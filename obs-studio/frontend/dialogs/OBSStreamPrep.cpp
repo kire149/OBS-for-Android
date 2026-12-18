@@ -130,7 +130,8 @@ bool OBSStreamPrep::LoadFile(const QString &path, QVector<Preset> &out, QString 
 	const QJsonObject root = doc.object();
 	lastId = root["last"].toString();
 	const QJsonArray arr = root["presets"].toArray();
-	for (const QJsonValue &v : arr) {
+	for (int i = 0; i < arr.size(); ++i) {
+		const QJsonValue v = arr.at(i);
 		if (!v.isObject())
 			continue;
 		Preset p = FromJson(v.toObject());
