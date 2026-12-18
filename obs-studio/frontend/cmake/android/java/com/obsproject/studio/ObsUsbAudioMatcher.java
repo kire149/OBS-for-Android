@@ -179,7 +179,7 @@ final class ObsUsbAudioMatcher {
             return exactBest.id;
 
         if (!target.hasAudio)
-            return -1;
+            return soleDeviceFallback(usbDevs, audioInputs, usbDeviceName, targetVidPid);
 
         // Disqualify any input whose resolved USB path or VID:PID explicitly
         // identifies a different physical USB device.
@@ -189,7 +189,7 @@ final class ObsUsbAudioMatcher {
                 eligibleInputs.add(in);
         }
         if (eligibleInputs.isEmpty())
-            return -1;
+            return soleDeviceFallback(usbDevs, audioInputs, usbDeviceName, targetVidPid);
 
         // 2) ALSA usbid (vid:pid) match if sysfs/procfs exposes it cleanly.
         int sameVidPidCount = 0;
@@ -244,7 +244,45 @@ final class ObsUsbAudioMatcher {
                 return best.id;
         }
 
-        return -1;
+        return soleDeviceFallback(usbDevs, audioInputs, usbDeviceName, targetVidPid);
+    }
+
+    /**
+     * Last resort when every identifying field is hidden by Android or SELinux: if the capture
+     * device is the only USB device attached at all, and every USB audio input belongs to one
+     * physical card, that card can only be the capture device's own audio interface. With a hub,
+     * a second USB device or two different cards, this refuses to guess.
+     */
+    private static int soleDeviceFallback(List<UsbDevInfo> usbDevs, List<AudioInInfo> audioInputs,
+                                          String targetUsbPath, String targetVidPid) {
+        if (usbDevs == null || usbDevs.size() != 1 || audioInputs == null || audioInputs.isEmpty())
+            return -1;
+        String firstKey = null;
+        AudioInInfo best = null;
+        for (AudioInInfo in : audioInputs) {
+            // Inputs already proven to belong to another USB device never qualify.
+            if (belongsToDifferentUsbDevice(in, targetUsbPath, targetVidPid))
+                continue;
+            String key = in.cardKey();
+            if (firstKey == null)
+                firstKey = key;
+            else if (!firstKey.equals(key) && !sameCardByName(in, best))
+                return -1;
+            if (isBetterCandidate(in, best))
+                best = in;
+        }
+        return best != null ? best.id : -1;
+    }
+
+    /** TYPE_USB_DEVICE and TYPE_USB_HEADSET often describe one card under two ids. */
+    private static boolean sameCardByName(AudioInInfo a, AudioInInfo b) {
+        if (a == null || b == null)
+            return false;
+        if (a.cardNum >= 0 && a.cardNum == b.cardNum)
+            return true;
+        String an = normalizeAlnum(stripAudioPrefix(a.productName));
+        String bn = normalizeAlnum(stripAudioPrefix(b.productName));
+        return !an.isEmpty() && an.equals(bn) && a.rawAddress.equals(b.rawAddress);
     }
 
     private static boolean belongsToDifferentUsbDevice(AudioInInfo in, String targetUsbPath, String targetVidPid) {
