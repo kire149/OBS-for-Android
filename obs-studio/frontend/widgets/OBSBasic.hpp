@@ -712,6 +712,7 @@ private slots:
 
 	void on_actionFullscreenInterface_triggered();
 	void on_actionRemux_triggered();
+	void on_actionStreamPrep_triggered();
 	void on_action_Settings_triggered();
 	void on_actionShowMacPermissions_triggered();
 #ifndef __ANDROID__

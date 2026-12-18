@@ -721,6 +721,7 @@
     <property name="title">
      <string>Basic.MainMenu.File</string>
     </property>
+    <addaction name="actionStreamPrep"/>
     <addaction name="actionShow_Recordings"/>
     <addaction name="actionRemux"/>
     <addaction name="separator"/>
@@ -1653,6 +1654,11 @@
    </property>
    <property name="class" stdset="0">
     <string notr="true">icon-down</string>
+   </property>
+  </action>
+  <action name="actionStreamPrep">
+   <property name="text">
+    <string>Basic.MainMenu.File.StreamPrep</string>
    </property>
   </action>
   <action name="actionShow_Recordings">

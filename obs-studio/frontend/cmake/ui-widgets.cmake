@@ -38,6 +38,7 @@ target_sources(
     widgets/OBSBasic_Service.cpp
     widgets/OBSBasic_StatusBar.cpp
     widgets/OBSBasic_Streaming.cpp
+    widgets/OBSBasic_StreamPrep.cpp
     widgets/OBSBasic_StudioMode.cpp
     widgets/OBSBasic_SysTray.cpp
     widgets/OBSBasic_Transitions.cpp
