@@ -38,9 +38,16 @@ final class ObsUsbAudioMatcher {
         final boolean hasAudio;
         final String productName;
         final String manufacturerName;
+        final boolean isHub;
 
         UsbDevInfo(String deviceName, int vendorId, int productId, boolean hasAudio,
                    String productName, String manufacturerName) {
+            this(deviceName, vendorId, productId, hasAudio, productName, manufacturerName, false);
+        }
+
+        UsbDevInfo(String deviceName, int vendorId, int productId, boolean hasAudio,
+                   String productName, String manufacturerName, boolean isHub) {
+            this.isHub = isHub;
             this.deviceName = deviceName != null ? deviceName : "";
             this.vendorId = vendorId;
             this.productId = productId;
@@ -108,7 +115,8 @@ final class ObsUsbAudioMatcher {
                     d.getProductId(),
                     hasUsbAudioInterface(d),
                     safeUsbProductName(d),
-                    safeUsbManufacturerName(d)));
+                    safeUsbManufacturerName(d),
+                    d.getDeviceClass() == UsbConstants.USB_CLASS_HUB));
         }
 
         List<AudioInInfo> audioInputs = new ArrayList<>();
@@ -249,13 +257,22 @@ final class ObsUsbAudioMatcher {
 
     /**
      * Last resort when every identifying field is hidden by Android or SELinux: if the capture
-     * device is the only USB device attached at all, and every USB audio input belongs to one
+     * device is the only non-hub USB device attached, and every USB audio input belongs to one
      * physical card, that card can only be the capture device's own audio interface. With a hub,
      * a second USB device or two different cards, this refuses to guess.
      */
     private static int soleDeviceFallback(List<UsbDevInfo> usbDevs, List<AudioInInfo> audioInputs,
                                           String targetUsbPath, String targetVidPid) {
-        if (usbDevs == null || usbDevs.size() != 1 || audioInputs == null || audioInputs.isEmpty())
+        if (usbDevs == null || audioInputs == null || audioInputs.isEmpty())
+            return -1;
+        // Hubs only carry traffic, so ignore them when counting; a hub with a card reader or a
+        // second camera still shows up as a separate non-hub device and blocks the guess.
+        int nonHub = 0;
+        for (UsbDevInfo d : usbDevs) {
+            if (!d.isHub)
+                nonHub++;
+        }
+        if (nonHub != 1)
             return -1;
         String firstKey = null;
         AudioInInfo best = null;
