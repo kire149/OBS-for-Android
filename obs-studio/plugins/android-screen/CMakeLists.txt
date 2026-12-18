@@ -3,7 +3,17 @@ cmake_minimum_required(VERSION 3.28...3.30)
 add_library(android-screen MODULE)
 add_library(OBS::android-screen ALIAS android-screen)
 
-target_sources(android-screen PRIVATE screen-capture.c screen-audio.c screen-jni.cpp screen-jni.h)
+target_sources(
+  android-screen
+  PRIVATE
+    audio-output-capture.c
+    audio-output-capture.h
+    screen-audio.c
+    screen-audio.h
+    screen-capture.c
+    screen-jni.cpp
+    screen-jni.h
+)
 target_link_libraries(android-screen PRIVATE OBS::libobs)
 
 if(OS_ANDROID)

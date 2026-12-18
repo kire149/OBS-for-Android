@@ -1502,7 +1502,11 @@ bool OBSApp::IsMissingFilesCheckDisabled()
  * mapping the UI asked for pulse_input_capture, which does not exist on Android,
  * so no audio input device was ever created. */
 #define INPUT_AUDIO_SOURCE "android_audio_input"
-#define OUTPUT_AUDIO_SOURCE "pulse_output_capture"
+/* android-screen registers 'android_audio_output' (system playback capture through
+ * MediaProjection). It used to point at pulse_output_capture, which does not exist
+ * on Android, so the Desktop Audio slot was never created and audio from other apps
+ * never reached the mixer. */
+#define OUTPUT_AUDIO_SOURCE "android_audio_output"
 #else
 #define INPUT_AUDIO_SOURCE "pulse_input_capture"
 #define OUTPUT_AUDIO_SOURCE "pulse_output_capture"

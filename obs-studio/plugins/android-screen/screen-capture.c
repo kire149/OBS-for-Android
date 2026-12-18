@@ -30,6 +30,7 @@
 #include <graphics/graphics.h>
 #include <obs-android.h>
 
+#include "audio-output-capture.h"
 #include "capture-size.h"
 #include "screen-audio.h"
 
@@ -40,8 +41,21 @@
 #define GPU_FIRST_FRAME_NS (10ULL * 1000000000ULL)
 #define GPU_RETRY_SECONDS 2
 
-/* 全设备一份投影令牌；最后一颗源销毁时交还给系统。 */
+/* 全设备一份投影令牌；最后一个使用者（屏幕采集源或系统音频输出采集源）销毁时交还给系统。 */
 static volatile long live_sources = 0;
+
+void screen_projection_ref(void)
+{
+	os_atomic_inc_long(&live_sources);
+}
+
+void screen_projection_unref(void)
+{
+	if (os_atomic_dec_long(&live_sources) == 0) {
+		blog(LOG_INFO, "android-screen: 最后一个投影使用者已销毁，正在释放投影授权");
+		screen_jni_release_consent();
+	}
+}
 
 enum screen_capture_state {
 	SCREEN_STATE_IDLE = 0,
@@ -657,7 +671,7 @@ static void *screen_create(obs_data_t *settings, obs_source_t *source)
 
 	c->source = source;
 	android_image_source_init(&c->img, source, c, screen_on_frame, screen_on_acquire_error);
-	os_atomic_inc_long(&live_sources);
+	screen_projection_ref();
 	apply_screen_settings(c, settings);
 	return c;
 }
@@ -676,10 +690,7 @@ static void screen_destroy(void *data)
 	close_capture(c, "源销毁");
 	pthread_mutex_unlock(&c->lifecycle_mx);
 
-	if (os_atomic_dec_long(&live_sources) == 0) {
-		blog(LOG_INFO, "android-screen: 最后一个屏幕采集源已销毁，正在释放投影授权");
-		screen_jni_release_consent();
-	}
+	screen_projection_unref();
 
 	if (!android_image_source_destroy(&c->img)) {
 		blog(LOG_ERROR, "android-screen: 源 '%s' 的回调线程仍在场 —— 这次不释放 data（故意泄漏）",
@@ -1166,6 +1177,7 @@ OBS_MODULE_USE_DEFAULT_LOCALE("android-screen", "en-US")
 bool obs_module_load(void)
 {
 	obs_register_source(&android_screen_capture_info);
+	obs_register_source(&android_audio_output_info);
 
 	const uint32_t flags = obs_get_source_output_flags("android_screen_capture");
 	if (!flags) {
@@ -1173,7 +1185,14 @@ bool obs_module_load(void)
 		return false;
 	}
 
-	blog(LOG_INFO, "android-screen: 已注册源类型 'android_screen_capture'（flags=0x%x，宿主接口就绪=%d）",
+	/* Audio Output Capture = padanan Desktop Audio. Frontend memakainya sebagai OutputAudioSource(). */
+	if (!obs_get_source_output_flags("android_audio_output")) {
+		blog(LOG_ERROR, "android-screen: 注册源类型 'android_audio_output' 失败，请查看 libobs 错误日志");
+		return false;
+	}
+
+	blog(LOG_INFO,
+	     "android-screen: 已注册源类型 'android_screen_capture'（flags=0x%x，宿主接口就绪=%d）与 'android_audio_output'",
 	     (unsigned)flags, (int)obs_android_screen_ready());
 	return true;
 }
