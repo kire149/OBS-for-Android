@@ -30,6 +30,7 @@
 #include <utility/audio-encoders.hpp>
 #ifdef __ANDROID__
 #include <utility/AndroidCodecCapabilities.hpp>
+#include <widgets/OBSAndroidDisplay.hpp>
 #include <widgets/OBSAndroidKeepAlive.hpp>
 #include <QCheckBox>
 #endif
@@ -1666,6 +1667,17 @@ void OBSBasicSettings::LoadGeneralSettings()
 	ui->keepReplayStreamStops->setChecked(keepReplayStreamStops);
 
 #ifdef __ANDROID__
+	if (androidUiRefreshRate) {
+		androidUiRefreshRate->clear();
+		androidUiRefreshRate->addItem(QTStr("Basic.Settings.General.AndroidUiRefreshRate.Auto"), 0);
+		for (int hz : obsAndroidSupportedRefreshRates()) {
+			androidUiRefreshRate->addItem(QStringLiteral("%1 Hz").arg(hz), hz);
+		}
+		const int savedHz = static_cast<int>(
+			config_get_int(App()->GetUserConfig(), "BasicWindow", "AndroidUiRefreshRate"));
+		const int idx = androidUiRefreshRate->findData(savedHz);
+		androidUiRefreshRate->setCurrentIndex(idx >= 0 ? idx : 0);
+	}
 	if (keepScreenOnDuringCapture) {
 		bool keepScreenOn =
 			config_get_bool(App()->GetUserConfig(), "BasicWindow", "KeepScreenOnDuringCapture");
@@ -3630,6 +3642,11 @@ void OBSBasicSettings::SaveGeneralSettings()
 	}
 
 #ifdef __ANDROID__
+	if (androidUiRefreshRate && WidgetChanged(androidUiRefreshRate)) {
+		const int hz = androidUiRefreshRate->currentData().toInt();
+		config_set_int(App()->GetUserConfig(), "BasicWindow", "AndroidUiRefreshRate", hz);
+		obsAndroidSetPreferredRefreshRate(hz);
+	}
 	bool syncAndroidControls = false;
 	if (keepScreenOnDuringCapture && WidgetChanged(keepScreenOnDuringCapture)) {
 		const bool enabled = keepScreenOnDuringCapture->isChecked();
@@ -4263,6 +4280,7 @@ void OBSBasicSettings::SaveSettings()
 	}
 	const auto oldColorSpace = OBSAndroidVideoColorSpace();
 	const auto oldColorRange = OBSAndroidVideoColorRange();
+	const auto oldVideoFormat = OBSAndroidVideoFormat();
 #endif
 	if (generalChanged) {
 		SaveGeneralSettings();
@@ -4299,7 +4317,8 @@ void OBSBasicSettings::SaveSettings()
 		const int videoRet = main->ResetVideo();
 #ifdef __ANDROID__
 		if (videoRet == OBS_VIDEO_SUCCESS &&
-		    (oldColorSpace != OBSAndroidVideoColorSpace() || oldColorRange != OBSAndroidVideoColorRange()))
+		    (oldColorSpace != OBSAndroidVideoColorSpace() || oldColorRange != OBSAndroidVideoColorRange() ||
+		     oldVideoFormat != OBSAndroidVideoFormat()))
 			resetOutputs = true;
 #endif
 		if (videoRet != OBS_VIDEO_SUCCESS && videoRet != OBS_VIDEO_CURRENTLY_ACTIVE) {
@@ -4359,9 +4378,16 @@ void OBSBasicSettings::SaveSettings()
 	}
 
 	bool langChanged = (ui->language->currentIndex() != prevLangIndex);
+#ifdef __ANDROID__
+	bool audioRestart = audioPageLoaded && (ui->channelSetup->currentIndex() != channelIndex ||
+						ui->sampleRate->currentIndex() != sampleRateIndex);
+	bool browserHWAccelChanged =
+		advancedPageLoaded && ui->browserHWAccel && ui->browserHWAccel->isChecked() != prevBrowserAccel;
+#else
 	bool audioRestart =
 		(ui->channelSetup->currentIndex() != channelIndex || ui->sampleRate->currentIndex() != sampleRateIndex);
 	bool browserHWAccelChanged = (ui->browserHWAccel && ui->browserHWAccel->isChecked() != prevBrowserAccel);
+#endif
 
 	if (langChanged || audioRestart || browserHWAccelChanged) {
 		restart = true;
@@ -4710,6 +4736,8 @@ void OBSBasicSettings::on_colorFormat_currentIndexChanged(int)
 	const QString format = ui->colorFormat->currentData().toString();
 	if (!loading && (space == "2100PQ" || space == "2100HLG") && format != "P010" && format != "I010")
 		ui->colorSpace->setCurrentIndex(ui->colorSpace->findData("709"));
+	if (!loading)
+		SimpleRecordingEncoderChanged();
 #endif
 	UpdateColorFormatSpaceWarning();
 }
@@ -6366,6 +6394,12 @@ void OBSBasicSettings::SimpleRecordingEncoderChanged()
 				   (activeSpace == VIDEO_CS_2100_PQ || activeSpace == VIDEO_CS_2100_HLG) &&
 				   OBSAndroidHevcMain10Available(activeSpace == VIDEO_CS_2100_PQ, false)) {
 				effectiveId = "android_mediacodec_hevc_main10";
+			} else if (recEncId && strcmp(recEncId, "android_mediacodec_hevc_main10") == 0 &&
+				   activeSpace != VIDEO_CS_2100_PQ && activeSpace != VIDEO_CS_2100_HLG) {
+				const QString selFmt = ui->colorFormat->currentData().toString();
+				if (selFmt != "P010" && selFmt != "I010" &&
+				    obs_get_encoder_codec("android_mediacodec_hevc"))
+					effectiveId = "android_mediacodec_hevc";
 			}
 
 			if (effectiveId && strncmp(effectiveId, "android_mediacodec_", 19) == 0) {

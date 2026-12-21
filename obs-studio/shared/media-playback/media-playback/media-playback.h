@@ -25,11 +25,12 @@ typedef void (*mp_video_cb)(void *opaque, struct obs_source_frame *frame);
 typedef void (*mp_audio_cb)(void *opaque, struct obs_source_audio *audio);
 typedef void (*mp_stop_cb)(void *opaque);
 #ifdef __ANDROID__
-typedef void *(*mp_android_window_cb)(void *opaque, int width, int height);
+typedef void *(*mp_android_window_cb)(void *opaque, int width, int height, int32_t dataspace);
 typedef void (*mp_android_release_window_cb)(void *opaque);
 typedef void (*mp_android_gpu_video_cb)(void *opaque, uint32_t width, uint32_t height,
 					enum video_colorspace space, enum video_range_type range,
-					enum video_trc trc, bool preload);
+					enum video_trc trc, bool is_bt2020, bool high_bit_depth,
+					uint16_t max_luminance, bool preload);
 typedef void (*mp_android_gpu_error_cb)(void *opaque);
 #endif
 
@@ -60,6 +61,26 @@ struct mp_media_info {
 	bool reconnecting;
 	bool request_preload;
 	bool full_decode;
+	/* Playlist item mode (threaded, non-cached playback only): on natural
+	 * non-looping EOF, park the media at its final timestamp/frame and notify
+	 * stop_cb once without resetting, rewinding, preloading the first frame,
+	 * or emitting audio. The caller owns advancing/ending and destroys the
+	 * media to restart it. Default false preserves the existing
+	 * rewind-and-preload EOF behaviour for ffmpeg_source, cached/full_decode
+	 * and looping playback. */
+	bool hold_at_eof;
+	/* Optional startup state for threaded (non-cached) playback, applied before
+	 * the media worker thread starts so an initial seek/pause request cannot
+	 * race the worker's startup reset. When initial_active is set, the caller
+	 * must not also call media_playback_play()/seek()/play_pause() for the
+	 * initial state. */
+	bool initial_active;
+	bool initial_paused;
+	bool initial_seek;
+	/* Decode forward from the demux keyframe and discard frames earlier than
+	 * initial_seek_ms on the worker thread (used for paused/resumed reopen). */
+	bool initial_seek_exact;
+	int64_t initial_seek_ms;
 };
 
 extern media_playback_t *media_playback_create(const struct mp_media_info *info);

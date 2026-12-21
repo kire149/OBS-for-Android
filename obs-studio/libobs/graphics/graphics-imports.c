@@ -42,6 +42,8 @@ bool load_graphics_imports(struct gs_exports *exports, void *module, const char 
 	bool success = true;
 #ifdef __ANDROID__
 	GRAPHICS_IMPORT(device_android_encoder_surface_create);
+	GRAPHICS_IMPORT(device_android_encoder_surface_create_ex);
+	GRAPHICS_IMPORT(device_android_encoder_surface_set_hdr_levels);
 	GRAPHICS_IMPORT(device_android_encoder_surface_submit);
 	GRAPHICS_IMPORT(device_android_encoder_surface_destroy);
 	GRAPHICS_IMPORT(device_android_fence_create);
@@ -49,12 +51,19 @@ bool load_graphics_imports(struct gs_exports *exports, void *module, const char 
 	GRAPHICS_IMPORT(device_android_fence_destroy);
 	GRAPHICS_IMPORT(device_android_encoder_surface_set_submit_fences);
 	GRAPHICS_IMPORT(device_android_external_texture_create);
+	GRAPHICS_IMPORT(device_android_external_texture_create_ex);
+	GRAPHICS_IMPORT(device_android_external_texture_set_color_params);
 	GRAPHICS_IMPORT(device_android_external_texture_get_id);
 	GRAPHICS_IMPORT(device_android_external_texture_render);
 	GRAPHICS_IMPORT(device_android_external_texture_render_fenced);
 	GRAPHICS_IMPORT(device_android_external_texture_render_buffer_fenced);
 	GRAPHICS_IMPORT(device_android_external_texture_set_buffer);
 	GRAPHICS_IMPORT(device_android_external_texture_destroy);
+	GRAPHICS_IMPORT(device_android_last_present_status);
+	GRAPHICS_IMPORT(device_android_gpu_timer_begin);
+	GRAPHICS_IMPORT(device_android_gpu_timer_end);
+	GRAPHICS_IMPORT(device_android_gpu_stage_begin);
+	GRAPHICS_IMPORT(device_android_gpu_stage_end);
 #endif
 
 	GRAPHICS_IMPORT(device_get_name);

@@ -179,6 +179,11 @@ static inline void render_main_texture(struct obs_core_video_mix *video)
 
 	profile_start(render_main_texture_name);
 	GS_DEBUG_MARKER_BEGIN(GS_DEBUG_COLOR_MAIN_TEXTURE, render_main_texture_name);
+#ifdef __ANDROID__
+	const bool main_mix = video == obs->video.mixes.array[0];
+	if (main_mix)
+		gs_android_gpu_stage_begin(GS_ANDROID_GPU_STAGE_CANVAS);
+#endif
 
 	struct vec4 clear_color;
 	vec4_set(&clear_color, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -225,6 +230,10 @@ static inline void render_main_texture(struct obs_core_video_mix *video)
 	pthread_mutex_unlock(&obs->data.draw_callbacks_mutex);
 
 	GS_DEBUG_MARKER_END();
+#ifdef __ANDROID__
+	if (main_mix)
+		gs_android_gpu_stage_end(GS_ANDROID_GPU_STAGE_CANVAS);
+#endif
 	profile_end(render_main_texture_name);
 }
 
@@ -528,7 +537,7 @@ static inline bool queue_frame(struct obs_core_video_mix *video, bool raw_active
 			video->android_rgb_stats.texture_copies++;
 			video->android_rgb_stats.win_texture_copies++;
 		}
-		if (android_rgb_mix(video) && !raw_active)
+		if (android_dynamic_rgb_pool(video) && !raw_active)
 			tf.android_produced_sync = gs_android_fence_create();
 		android_record_rgb_pool_water(video);
 #else
@@ -617,6 +626,7 @@ static inline void render_video(struct obs_core_video_mix *video, bool raw_activ
 #ifdef __ANDROID__
 	video->android_borrowed_mix = NULL;
 	video->android_borrowed_slot = -1;
+	video->android_canvas_frame_borrower = NULL;
 	size_t reuse_idx;
 	if (gpu_active && !raw_active && android_can_borrow_canvas(video) &&
 	    can_reuse_mix_texture(video, &reuse_idx)) {
@@ -648,14 +658,25 @@ static inline void render_video(struct obs_core_video_mix *video, bool raw_activ
 		video->rgb_encode_texture = output_texture;
 
 		if (gpu_active) {
-			convert_textures = video->convert_textures_encode;
+#ifdef __ANDROID__
+			/* RGB-rendered mixes (RGBA / P010 RGBA16F) feed RGB texture
+			 * encoders directly from rgb_encode_texture. */
+			if (!video->using_rgb_tex)
+#endif
+				convert_textures = video->convert_textures_encode;
 #ifdef _WIN32
 			copy_surfaces = video->copy_surfaces_encode;
 			channel_count = 1;
 #endif
 		}
 
+#ifdef __ANDROID__
+		/* P010 Surface encoding reads the RGBA16F output texture directly;
+		 * only raw consumers need the GPU P010 conversion targets. */
+		if (video->gpu_conversion && (!video->using_rgb_tex || raw_active)) {
+#else
 		if (video->gpu_conversion) {
+#endif
 			render_convert_texture(video, convert_textures, output_texture);
 		}
 
@@ -1024,10 +1045,18 @@ static inline void output_frames(void)
 	pthread_mutex_unlock(&obs->data.draw_callbacks_mutex);
 #endif
 	pthread_mutex_lock(&obs->video.mixes_mutex);
+#ifdef __ANDROID__
+	const bool batch_canvas = !any_callbacks_active && android_can_batch_canvas_output();
+	obs->video.android_surface_active = false;
+	if (batch_canvas)
+		gs_enter_context(obs->video.graphics);
+#endif
 	for (size_t i = 0, num = obs->video.mixes.num; i < num; i++) {
 		struct obs_core_video_mix *mix = obs->video.mixes.array[i];
 		if (mix->view) {
 #ifdef __ANDROID__
+			if (mix->gpu_was_active && mix->using_rgb_tex)
+				obs->video.android_surface_active = true;
 			if (!android_mix_has_consumers(mix, i, any_display_active, any_callbacks_active)) {
 				mix->texture_rendered = false;
 				mix->android_cur_canvas_slot = -1;
@@ -1049,6 +1078,10 @@ static inline void output_frames(void)
 			num--;
 		}
 	}
+#ifdef __ANDROID__
+	if (batch_canvas)
+		gs_leave_context();
+#endif
 	pthread_mutex_unlock(&obs->video.mixes_mutex);
 }
 
@@ -1222,9 +1255,13 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 	profile_start(context->video_thread_name);
 	source_profiler_frame_begin();
 
+	/* GLES device_begin_frame is empty. Avoid binding and immediately
+	 * releasing the display EGL surface before source ticks on Android. */
+#ifndef __ANDROID__
 	gs_enter_context(obs->video.graphics);
 	gs_begin_frame();
 	gs_leave_context();
+#endif
 
 	profile_start(tick_sources_name);
 	context->last_time = tick_sources(obs->video.video_time, context->last_time);

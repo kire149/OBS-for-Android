@@ -42,6 +42,11 @@
 #include <obsversion.h>
 #include <caption/caption.h>
 
+#ifdef __ANDROID__
+#include "android-display-stats.h"
+#include "android-preview.h"
+#endif
+
 /* Custom helpers for the UUID hash table */
 #define HASH_FIND_UUID(head, uuid, out) HASH_FIND(hh_uuid, head, uuid, UUID_STR_LENGTH, out)
 #define HASH_ADD_UUID(head, uuid_field, add) HASH_ADD(hh_uuid, head, uuid_field[0], UUID_STR_LENGTH, add)
@@ -304,18 +309,10 @@ struct obs_display {
 #ifdef __ANDROID__
 	/* Protected by draw_info_mutex: */
 	bool android_bg_paused;
+	bool android_main_preview;
 	/* Owned exclusively by the graphics render thread: */
-	struct {
-		uint64_t window_start_ns;
-		uint64_t last_present_ns;
-		uint64_t presented;
-		uint64_t bg_paused_skipped;
-		uint64_t not_ready_skipped;
-		uint64_t interval_sum_us;
-		uint32_t interval_min_us;
-		uint32_t interval_max_us;
-		uint32_t interval_count;
-	} android_stats;
+	struct android_display_stats android_stats;
+	struct android_preview_pacing android_pacing;
 #endif
 
 	struct obs_display *next;
@@ -393,6 +390,9 @@ struct obs_core_video_mix {
 	bool android_canvas_mutex_init;
 	struct obs_core_video_mix *android_borrowed_mix;
 	int android_borrowed_slot;
+	/* Graphics-thread-only: the single mix allowed to claim this mix's
+	 * prepared canvas ring slot for the current frame. */
+	struct obs_core_video_mix *android_canvas_frame_borrower;
 	size_t android_rgb_slots;
 	uint64_t android_div_frame_seq;
 	uint64_t android_cur_frame_seq;
@@ -495,6 +495,9 @@ struct obs_core_video {
 	pthread_t video_thread;
 	uint32_t total_frames;
 	uint32_t lagged_frames;
+#ifdef __ANDROID__
+	bool android_surface_active;
+#endif
 	bool thread_initialized;
 
 	gs_texture_t *transparent_texture;
@@ -1013,6 +1016,12 @@ struct obs_source {
 	uint32_t async_convert_width[MAX_AV_PLANES];
 	uint32_t async_convert_height[MAX_AV_PLANES];
 	uint64_t async_last_rendered_ts;
+	/* Async video generation tracking. Bumped by an explicit
+	 * obs_source_output_video(NULL), and recorded when a frame from the current
+	 * generation is actually uploaded to the draw textures. */
+	uint64_t async_generation;
+	uint64_t async_cur_texture_generation;
+	uint64_t async_prev_texture_generation;
 
 	pthread_mutex_t caption_cb_mutex;
 	DARRAY(struct caption_cb_info) caption_cb_list;

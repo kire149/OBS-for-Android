@@ -65,11 +65,29 @@ static void *gpu_encode_thread(void *data)
 		pthread_mutex_lock(&video->gpu_encoder_mutex);
 
 		deque_pop_front(&video->gpu_encoder_queue, &tf, sizeof(tf));
+#ifdef __ANDROID__
+		/* A consumer fence proves that this texture was actually read.
+		 * Count distinct queue entries, never repeated timestamps. Leave
+		 * the normal one-frame pipeline delay and short bursts alone. */
+		const bool backlogged_repeat = tf.android_consumed_sync && !tf.android_produced_sync &&
+					       video->gpu_encoder_queue.size >= 3 * sizeof(tf);
+#endif
 		timestamp = tf.timestamp;
 		lock_key = tf.lock_key;
 		next_key = tf.lock_key;
 
 		video_output_inc_texture_frames(video->video);
+#ifdef __ANDROID__
+		/* On Android, SDR Surface encoders run on an encoder-only RGB mix
+		 * while Stats / StatusBar / AutoConfig query obs_get_video() (mix[0]).
+		 * Mirror texture-frame totals onto the main video output so encoding
+		 * lag stats stay visible and monotonic across start/stop. */
+		if (video->encoder_only_mix) {
+			video_t *main_video = obs_get_video();
+			if (main_video && main_video != video->video)
+				video_output_inc_texture_frames(main_video);
+		}
+#endif
 
 		for (size_t i = 0; i < video->gpu_encoders.num; i++) {
 			obs_encoder_t *encoder = obs_encoder_get_ref(video->gpu_encoders.array[i]);
@@ -81,6 +99,9 @@ static void *gpu_encode_thread(void *data)
 
 		/* -------------- */
 
+#ifdef __ANDROID__
+		bool android_dropped_overload = false;
+#endif
 		for (size_t i = 0; i < encoders.num; i++) {
 			struct encoder_packet pkt = {0};
 			bool received = false;
@@ -195,7 +216,12 @@ static void *gpu_encode_thread(void *data)
 				tex.tex[1] = tf.tex_uv;
 				tex.tex[2] = NULL;
 #ifdef __ANDROID__
-				const bool use_fenced = (encoders.num == 1 && tf.android_produced_sync != NULL);
+				/* A repeated frame still owns the previous reader's fence. */
+				const bool use_fenced = encoders.num == 1 &&
+							(tf.android_produced_sync || tf.android_consumed_sync);
+				tex.android_backlogged_repeat = backlogged_repeat && use_fenced &&
+								encoder->frame_rate_divisor == 1 &&
+								!encoder->encoder_group && encoder->first_received;
 				if (use_fenced)
 					gs_android_encoder_surface_set_submit_fences(&tf.android_produced_sync,
 										     &tf.android_consumed_sync);
@@ -205,6 +231,8 @@ static void *gpu_encode_thread(void *data)
 #ifdef __ANDROID__
 				if (use_fenced)
 					gs_android_encoder_surface_set_submit_fences(NULL, NULL);
+				if (tex.android_dropped_overload)
+					android_dropped_overload = true;
 #endif
 			} else {
 				success = encoder->info.encode_texture(encoder->context.data, tf.handle,
@@ -232,7 +260,8 @@ static void *gpu_encode_thread(void *data)
 				ept->fer = fer_ts;
 			}
 
-			if (success || !(encoder->info.caps & OBS_ENCODER_CAP_PASS_TEXTURE_RGB))
+			if (success || !(encoder->info.caps &
+					 (OBS_ENCODER_CAP_PASS_TEXTURE_RGB | OBS_ENCODER_CAP_PASS_TEXTURE_RGB16F)))
 				send_off_encoder_packet(encoder, success, received, &pkt);
 			else
 				obs_encoder_gpu_error(encoder);
@@ -253,8 +282,25 @@ static void *gpu_encode_thread(void *data)
 			deque_push_front(&video->gpu_encoder_queue, &tf, sizeof(tf));
 
 			video_output_inc_texture_skipped_frames(video->video);
+#ifdef __ANDROID__
+			if (video->encoder_only_mix) {
+				video_t *main_video = obs_get_video();
+				if (main_video && main_video != video->video)
+					video_output_inc_texture_skipped_frames(main_video);
+			}
+#endif
 		} else {
 #ifdef __ANDROID__
+			/* Count fresh frames dropped by MediaCodec overload/busy at most once
+			 * per popped frame, without double-counting across encoders or repeats. */
+			if (android_dropped_overload && !backlogged_repeat) {
+				video_output_inc_texture_skipped_frames(video->video);
+				if (video->encoder_only_mix) {
+					video_t *main_video = obs_get_video();
+					if (main_video && main_video != video->video)
+						video_output_inc_texture_skipped_frames(main_video);
+				}
+			}
 			android_release_canvas_ref(&tf);
 #endif
 			deque_push_back(&video->gpu_encoder_avail_queue, &tf, sizeof(tf));
@@ -290,7 +336,7 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 #ifdef __ANDROID__
 	memset(&video->android_rgb_stats, 0, sizeof(video->android_rgb_stats));
 	android_reset_early_divisor(video);
-	if (android_rgb_mix(video)) {
+	if (android_dynamic_rgb_pool(video)) {
 		slots = ANDROID_RGB_INITIAL_SLOTS;
 		video->android_rgb_slots = slots;
 	}
@@ -308,7 +354,11 @@ bool init_gpu_encoding(struct obs_core_video_mix *video)
 		gs_texture_t *tex_uv = NULL;
 
 		if (video->using_rgb_tex) {
-			tex = gs_texture_create(info->width, info->height, GS_BGRA, 1, NULL, GS_RENDER_TARGET);
+			const enum gs_color_format format = video->render_texture
+								    ? gs_texture_get_color_format(video->render_texture)
+								    : GS_BGRA;
+			tex = gs_texture_create(info->width, info->height, format, 1, NULL,
+						GS_RENDER_TARGET);
 		} else if (info->format == VIDEO_FORMAT_P010) {
 			gs_texture_create_p010(&tex, &tex_uv, info->width, info->height,
 					       GS_RENDER_TARGET | GS_SHARED_KM_TEX);

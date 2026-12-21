@@ -304,10 +304,36 @@ typedef void gs_sync_t;
 #ifdef __ANDROID__
 typedef void gs_android_encoder_surface_t;
 typedef void gs_android_external_texture_t;
+enum gs_android_encoder_transfer {
+	GS_ANDROID_ENCODER_TRANSFER_SRGB = 0,
+	GS_ANDROID_ENCODER_TRANSFER_PQ,
+	GS_ANDROID_ENCODER_TRANSFER_HLG,
+};
+enum gs_android_encoder_matrix {
+	GS_ANDROID_ENCODER_MATRIX_709 = 0,
+	GS_ANDROID_ENCODER_MATRIX_601,
+	GS_ANDROID_ENCODER_MATRIX_2020,
+};
+enum gs_android_encoder_surface_mode {
+	GS_ANDROID_ENCODER_SURFACE_AUTO = 0,
+	GS_ANDROID_ENCODER_SURFACE_RGB10,
+	GS_ANDROID_ENCODER_SURFACE_YUV10,
+};
+struct gs_android_encoder_surface_config {
+	bool is_10bit;
+	enum gs_android_encoder_surface_mode mode;
+	enum gs_android_encoder_transfer transfer;
+	enum gs_android_encoder_matrix matrix;
+	bool full_range;
+};
 /* Create/destroy and all external-texture operations require a graphics
  * context. Submit manages short context acquisitions itself and must be called
  * without the graphics lock: a stalled codec must not stall scene rendering. */
 EXPORT gs_android_encoder_surface_t *gs_android_encoder_surface_create(void *native_window);
+EXPORT gs_android_encoder_surface_t *
+gs_android_encoder_surface_create_ex(void *native_window, const struct gs_android_encoder_surface_config *config);
+EXPORT void gs_android_encoder_surface_set_hdr_levels(gs_android_encoder_surface_t *surface, float sdr_white_nits,
+						       float hdr_nominal_peak_level);
 EXPORT bool gs_android_encoder_surface_submit(gs_android_encoder_surface_t *surface, gs_texture_t *texture,
 					      int64_t timestamp_ns);
 EXPORT void gs_android_encoder_surface_destroy(gs_android_encoder_surface_t *surface);
@@ -315,7 +341,21 @@ EXPORT void *gs_android_fence_create(void);
 EXPORT void gs_android_fence_wait_and_destroy(void *fence);
 EXPORT void gs_android_fence_destroy(void *fence);
 EXPORT void gs_android_encoder_surface_set_submit_fences(void **produced_fence, void **consumed_fence);
+enum gs_android_external_color_mode {
+	GS_ANDROID_EXT_COLOR_SRGB = 0,
+	GS_ANDROID_EXT_COLOR_SDR_16F = 1,
+	GS_ANDROID_EXT_COLOR_BT2020_SDR_16F = 2,
+	GS_ANDROID_EXT_COLOR_PQ_16F = 3,
+	GS_ANDROID_EXT_COLOR_HLG_16F = 4,
+};
+
 EXPORT gs_android_external_texture_t *gs_android_external_texture_create(uint32_t width, uint32_t height);
+EXPORT gs_android_external_texture_t *gs_android_external_texture_create_ex(uint32_t width, uint32_t height,
+									    enum gs_color_format format);
+EXPORT void gs_android_external_texture_set_color_params(gs_android_external_texture_t *texture,
+							 enum gs_android_external_color_mode mode,
+							 float max_over_sdr_white_nits, float hlg_exponent,
+							 float hdr_lw, float hdr_lmax);
 EXPORT uint32_t gs_android_external_texture_get_id(gs_android_external_texture_t *texture);
 /* The returned texture belongs to the external-texture handle. */
 EXPORT gs_texture_t *gs_android_external_texture_render(gs_android_external_texture_t *texture,
@@ -337,6 +377,25 @@ EXPORT gs_texture_t *gs_android_external_texture_render_buffer_fenced(gs_android
  * previous image is released here, one frame after its last use. */
 EXPORT bool gs_android_external_texture_set_buffer(gs_android_external_texture_t *texture, void *ahardware_buffer);
 EXPORT void gs_android_external_texture_destroy(gs_android_external_texture_t *texture);
+
+/* Result of the most recent gs_present() until the next one. */
+enum gs_android_present_status {
+	GS_ANDROID_PRESENT_NONE = 0,
+	GS_ANDROID_PRESENT_SUCCESS = 1,
+	GS_ANDROID_PRESENT_FAILED = 2,
+	GS_ANDROID_PRESENT_NOT_READY = 3,
+};
+EXPORT enum gs_android_present_status gs_android_last_present_status(void);
+EXPORT void gs_android_gpu_timer_frame_begin(void);
+EXPORT void gs_android_gpu_timer_frame_end(void);
+enum gs_android_gpu_stage {
+	GS_ANDROID_GPU_STAGE_NONE,
+	GS_ANDROID_GPU_STAGE_CANVAS,
+	GS_ANDROID_GPU_STAGE_OES,
+	GS_ANDROID_GPU_STAGE_UPLOAD,
+};
+EXPORT void gs_android_gpu_stage_begin(enum gs_android_gpu_stage stage);
+EXPORT void gs_android_gpu_stage_end(enum gs_android_gpu_stage stage);
 #endif
 typedef struct graphics_subsystem graphics_t;
 

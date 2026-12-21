@@ -3,13 +3,16 @@
 
 #ifdef __ANDROID__
 
+#include <QApplication>
 #include <QCoreApplication>
+#include <QEvent>
 #include <QJniEnvironment>
 #include <QMouseEvent>
 #include <QObject>
 #include <QPoint>
 #include <QPointer>
 #include <QStringList>
+#include <QTimer>
 #include <QWidget>
 #include <QWindow>
 #include <utility/AndroidJniContext.hpp>
@@ -17,6 +20,7 @@
 
 #include <android/log.h>
 #include <android/native_window_jni.h>
+#include <sys/system_properties.h>
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +43,16 @@ struct DisplayTarget {
 std::mutex targetsMutex;
 std::unordered_map<qint64, DisplayTarget> targets;
 qint64 nextId = 0;
+
+struct ViewOrderRequest {
+	QPointer<QWidget> mainWindow;
+	QPointer<QWidget> floatingWindow;
+	std::function<void()> onDeferred;
+};
+
+std::mutex viewOrderMutex;
+std::unordered_map<qint64, ViewOrderRequest> viewOrderRequests;
+qint64 nextViewOrderRequestId = 0;
 
 template<typename Fn>
 void dispatchToQtMainThread(jlong id, Fn &&fn)
@@ -91,6 +105,54 @@ void nativePresentationDismissed(JNIEnv *, jclass, jlong id)
 	dispatchToQtMainThread(id, [](OBSAndroidDisplay *display) { display->dismissed(); });
 }
 
+jstring nativeGetSystemProperty(JNIEnv *env, jclass, jstring keyObj)
+{
+	if (!env || !keyObj)
+		return nullptr;
+	const char *key = env->GetStringUTFChars(keyObj, nullptr);
+	if (!key)
+		return nullptr;
+	char value[PROP_VALUE_MAX] = {0};
+	const int len = __system_property_get(key, value);
+	env->ReleaseStringUTFChars(keyObj, key);
+	if (len <= 0)
+		return nullptr;
+	return env->NewStringUTF(value);
+}
+
+void nativeViewOrderResult(JNIEnv *, jclass, jlong requestId, jboolean above)
+{
+	ViewOrderRequest req;
+	{
+		std::lock_guard lock(viewOrderMutex);
+		const auto it = viewOrderRequests.find(requestId);
+		if (it == viewOrderRequests.end())
+			return;
+		req = std::move(it->second);
+		viewOrderRequests.erase(it);
+	}
+	if (above != JNI_TRUE)
+		return;
+	QCoreApplication *app = QCoreApplication::instance();
+	if (!app || QCoreApplication::closingDown())
+		return;
+	QMetaObject::invokeMethod(
+		app,
+		[mainWindow = req.mainWindow, floatingWindow = req.floatingWindow,
+		 onDeferred = std::move(req.onDeferred)]() {
+			if (!mainWindow || !floatingWindow || !mainWindow->isVisible() || !floatingWindow->isVisible())
+				return;
+			if (QApplication::activeModalWidget() || QApplication::activePopupWidget() ||
+			    QApplication::mouseButtons() != Qt::NoButton) {
+				if (onDeferred)
+					onDeferred();
+				return;
+			}
+			floatingWindow->raise();
+		},
+		Qt::QueuedConnection);
+}
+
 bool registerSurfaceCallback()
 {
 	static const bool registered = [] {
@@ -98,6 +160,10 @@ bool registerSurfaceCallback()
 		return env.registerNativeMethods(displayHostClass, {
 			{ "nativeSurfaceChanged", "(JLandroid/view/Surface;I)V",
 			  reinterpret_cast<void *>(nativeSurfaceChanged) },
+			{ "nativeGetSystemProperty", "(Ljava/lang/String;)Ljava/lang/String;",
+			  reinterpret_cast<void *>(nativeGetSystemProperty) },
+			{ "nativeViewOrderResult", "(JZ)V",
+			  reinterpret_cast<void *>(nativeViewOrderResult) },
 		});
 	}();
 	return registered;
@@ -176,11 +242,8 @@ OBSAndroidDisplay::~OBSAndroidDisplay()
 		host.callMethod<void>("close");
 }
 
-bool OBSAndroidDisplay::attach(QWindow *window)
+bool OBSAndroidDisplay::attach(QWindow *window, OBSAndroidDisplayRole role)
 {
-	if (host.isValid())
-		return true;
-
 	if (!window || !registerSurfaceCallback())
 		return false;
 
@@ -189,9 +252,19 @@ bool OBSAndroidDisplay::attach(QWindow *window)
 	if (!view)
 		return false;
 
+	if (host.isValid()) {
+		QJniEnvironment env;
+		if (!externalMode && parent.isValid() && env->IsSameObject(parent.object(), view))
+			return true;
+		host.callMethod<void>("close");
+		host = QJniObject();
+		surface = QJniObject();
+	}
+
 	externalMode = false;
 	parent = QJniObject(view);
-	host = QJniObject(displayHostClass, "(Landroid/view/ViewGroup;J)V", parent.object(), jlong(id));
+	host = QJniObject(displayHostClass, "(Landroid/view/ViewGroup;JI)V", parent.object(), jlong(id),
+			  jint(static_cast<int>(role)));
 	return host.isValid();
 }
 
@@ -269,6 +342,157 @@ QPoint obsAndroidTrueGlobalPos(const QWidget *w, const QMouseEvent *event)
 		}
 	}
 	return event->globalPosition().toPoint();
+}
+
+void obsAndroidEnsureFloatingAboveMain(QWidget *mainWindow, QWidget *floatingWindow,
+				       std::function<void()> onDeferred)
+{
+	if (!mainWindow || !floatingWindow || mainWindow == floatingWindow || !floatingWindow->isVisible())
+		return;
+	if (!registerSurfaceCallback())
+		return;
+	QWindow *wm = mainWindow->windowHandle();
+	QWindow *wf = floatingWindow->windowHandle();
+	if (!wm || !wm->handle() || !wf || !wf->handle())
+		return;
+
+	qint64 reqId = 0;
+	{
+		std::lock_guard lock(viewOrderMutex);
+		reqId = ++nextViewOrderRequestId;
+		viewOrderRequests.emplace(reqId, ViewOrderRequest{mainWindow, floatingWindow, std::move(onDeferred)});
+	}
+	QJniObject::callStaticMethod<void>(displayHostClass, "checkViewStackedAboveAsync",
+					   "(Landroid/view/View;Landroid/view/View;J)V",
+					   reinterpret_cast<jobject>(wm->winId()),
+					   reinterpret_cast<jobject>(wf->winId()), jlong(reqId));
+	QJniEnvironment env;
+	if (env.checkAndClearExceptions()) {
+		std::lock_guard lock(viewOrderMutex);
+		viewOrderRequests.erase(reqId);
+	}
+}
+
+namespace {
+class AndroidFloatingZOrderGuard : public QObject {
+public:
+	AndroidFloatingZOrderGuard(QObject *owner, std::function<void()> reconcileFn)
+		: QObject(owner),
+		  reconcile(std::move(reconcileFn))
+	{
+		timer.setSingleShot(true);
+		timer.setInterval(0);
+		connect(&timer, &QTimer::timeout, this, [this] { flush(); });
+		if (qApp)
+			qApp->installEventFilter(this);
+	}
+
+	~AndroidFloatingZOrderGuard() override
+	{
+		if (qApp)
+			qApp->removeEventFilter(this);
+	}
+
+	void request()
+	{
+		dirty = true;
+		if (!timer.isActive())
+			timer.start();
+	}
+
+protected:
+	bool eventFilter(QObject *, QEvent *event) override
+	{
+		if (!dirty)
+			return false;
+		switch (event->type()) {
+		case QEvent::MouseButtonRelease:
+		case QEvent::TouchEnd:
+		case QEvent::TouchCancel:
+		case QEvent::UngrabMouse:
+		case QEvent::Hide:
+		case QEvent::Close:
+			if (!timer.isActive())
+				timer.start();
+			break;
+		default:
+			break;
+		}
+		return false;
+	}
+
+private:
+	void flush()
+	{
+		if (!dirty)
+			return;
+		if (QApplication::activeModalWidget() || QApplication::activePopupWidget() ||
+		    QApplication::mouseButtons() != Qt::NoButton) {
+			return;
+		}
+		dirty = false;
+		if (reconcile)
+			reconcile();
+	}
+
+	QTimer timer;
+	std::function<void()> reconcile;
+	bool dirty = false;
+};
+} // namespace
+
+std::function<void()> obsAndroidCreateFloatingZOrderSync(QObject *owner, std::function<void()> reconcile)
+{
+	QPointer<AndroidFloatingZOrderGuard> guard(new AndroidFloatingZOrderGuard(owner, std::move(reconcile)));
+	return [guard]() {
+		if (guard)
+			guard->request();
+	};
+}
+
+QList<int> obsAndroidSupportedRefreshRates()
+{
+	QList<int> rates;
+	const QJniObject activity = obsAndroidActivity();
+	if (!activity.isValid())
+		return rates;
+
+	const QJniObject arrObj = QJniObject::callStaticObjectMethod(displayHostClass, "getSupportedRefreshRates",
+								     "(Landroid/app/Activity;)[I", activity.object());
+	QJniEnvironment env;
+	if (env.checkAndClearExceptions() || !arrObj.isValid())
+		return rates;
+
+	auto arr = arrObj.object<jintArray>();
+	if (!arr)
+		return rates;
+
+	const jsize len = env->GetArrayLength(arr);
+	if (len <= 0)
+		return rates;
+
+	rates.reserve(len);
+	jint *elems = env->GetIntArrayElements(arr, nullptr);
+	if (elems) {
+		for (jsize i = 0; i < len; ++i) {
+			if (elems[i] > 0)
+				rates.append(static_cast<int>(elems[i]));
+		}
+		env->ReleaseIntArrayElements(arr, elems, JNI_ABORT);
+	}
+	return rates;
+}
+
+void obsAndroidSetPreferredRefreshRate(int targetHz)
+{
+	const QJniObject activity = obsAndroidActivity();
+	if (!activity.isValid())
+		return;
+
+	QJniObject::callStaticMethod<void>(displayHostClass, "setPreferredRefreshRate", "(Landroid/app/Activity;I)V",
+					   activity.object(), static_cast<jint>(targetHz));
+	QJniEnvironment env;
+	env.checkAndClearExceptions();
 }
 
 void obsAndroidDisplayLog(const char *fmt, ...)

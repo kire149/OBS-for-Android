@@ -923,6 +923,7 @@ EXPORT void obs_remove_tick_callback(void (*tick)(void *param, float seconds), v
 
 EXPORT void obs_add_main_render_callback(void (*draw)(void *param, uint32_t cx, uint32_t cy), void *param);
 EXPORT void obs_remove_main_render_callback(void (*draw)(void *param, uint32_t cx, uint32_t cy), void *param);
+EXPORT size_t obs_get_main_render_callback_count(void);
 
 EXPORT void obs_add_main_rendered_callback(void (*rendered)(void *param), void *param);
 EXPORT void obs_remove_main_rendered_callback(void (*rendered)(void *param), void *param);
@@ -1055,6 +1056,7 @@ EXPORT void obs_display_set_enabled(obs_display_t *display, bool enable);
 EXPORT bool obs_display_enabled(obs_display_t *display);
 #ifdef __ANDROID__
 EXPORT void obs_display_set_android_background_paused(obs_display_t *display, bool paused);
+EXPORT void obs_display_set_android_main_preview(obs_display_t *display);
 #endif
 
 EXPORT void obs_display_set_background_color(obs_display_t *display, uint32_t color);
@@ -1186,6 +1188,12 @@ EXPORT void obs_source_default_render(obs_source_t *source);
 /** Draw the current async frame from a custom video_render implementation.
  * Requires the graphics context. Does not recurse through filters/video_render. */
 EXPORT void obs_source_draw_async_frame(obs_source_t *source);
+
+/** Returns true when obs_source_draw_async_frame() would currently draw a frame
+ * produced by the current async generation (after filters and deinterlace have
+ * processed it). Use after obs_source_output_video(source, NULL) to start a new
+ * generation. Does not modify state. */
+EXPORT bool obs_source_async_frame_drawable(obs_source_t *source);
 
 /** Adds a filter to the source (which is used whenever the source is used) */
 EXPORT void obs_source_filter_add(obs_source_t *source, obs_source_t *filter);
@@ -1460,6 +1468,17 @@ EXPORT void obs_source_draw(gs_texture_t *image, int x, int y, uint32_t cx, uint
  */
 EXPORT void obs_source_output_video(obs_source_t *source, const struct obs_source_frame *frame);
 EXPORT void obs_source_output_video2(obs_source_t *source, const struct obs_source_frame2 *frame);
+
+/**
+ * Reference-counted zero-copy async frame handoff.
+ * Callers acquire a frame from the source's internal async cache, assemble
+ * pixel data directly into frame->data[], and transfer ownership back via
+ * obs_source_submit_async_frame() or release it via obs_source_discard_async_frame().
+ */
+EXPORT struct obs_source_frame *obs_source_acquire_async_frame(obs_source_t *source, enum video_format format,
+							       uint32_t width, uint32_t height);
+EXPORT void obs_source_submit_async_frame(obs_source_t *source, struct obs_source_frame *frame);
+EXPORT void obs_source_discard_async_frame(obs_source_t *source, struct obs_source_frame *frame);
 
 EXPORT void obs_source_set_async_rotation(obs_source_t *source, long rotation);
 

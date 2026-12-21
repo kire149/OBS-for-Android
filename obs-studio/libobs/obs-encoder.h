@@ -42,6 +42,9 @@ typedef struct obs_encoder obs_encoder_t;
 /* GPU RGB texture input. Requires PASS_TEXTURE and encode_texture2; tex[0]
  * contains the composed image, rather than the Y plane of an NV12 texture. */
 #define OBS_ENCODER_CAP_PASS_TEXTURE_RGB (1 << 7)
+/* High-precision RGB texture input (VIDEO_FORMAT_P010 mix rendering to
+ * GS_RGBA16F). Requires PASS_TEXTURE and PASS_TEXTURE_RGB. */
+#define OBS_ENCODER_CAP_PASS_TEXTURE_RGB16F (1 << 8)
 
 /** Specifies the encoder type */
 enum obs_encoder_type {
@@ -186,6 +189,12 @@ struct encoder_texture {
 	uint32_t handle;
 	/** Textures, length determined by format */
 	struct gs_texture *tex[4];
+#ifdef __ANDROID__
+	/** This image was already submitted and newer textures are waiting. */
+	bool android_backlogged_repeat;
+	/** Set by the encoder when a fresh frame was shed under overload/busy. */
+	bool android_dropped_overload;
+#endif
 };
 
 /**
@@ -361,6 +370,13 @@ struct obs_encoder_info {
 };
 
 EXPORT void obs_register_encoder_s(const struct obs_encoder_info *info, size_t size);
+
+/**
+ * Returns whether the given encoder instance currently receives GPU texture
+ * input, taking runtime capability downgrades (e.g. RGB GPU mix unavailable)
+ * into account. Unlike obs_encoder_get_caps(), this reflects the active info.
+ */
+EXPORT bool obs_encoder_gpu_encode_available(const obs_encoder_t *encoder);
 
 /**
  * Register an encoder definition to the current obs context.  This should be

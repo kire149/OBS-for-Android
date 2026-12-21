@@ -1420,26 +1420,51 @@ gs_texture_t *gs_texture_create(uint32_t width, uint32_t height, enum gs_color_f
 struct android_surface_wrapper {
 	gs_android_encoder_surface_t *backend;
 	bool (*submit)(gs_android_encoder_surface_t *, gs_texture_t *, int64_t);
+	void (*set_levels)(gs_android_encoder_surface_t *, float, float);
 	void (*destroy)(gs_android_encoder_surface_t *);
 };
 
 static void (*android_set_submit_fences_fn)(void **, void **) = NULL;
 
-gs_android_encoder_surface_t *gs_android_encoder_surface_create(void *window)
+gs_android_encoder_surface_t *gs_android_encoder_surface_create_ex(
+	void *window, const struct gs_android_encoder_surface_config *config)
 {
-	if (!gs_valid("gs_android_encoder_surface_create") || !window)
+	if (!gs_valid("gs_android_encoder_surface_create_ex") || !window || !config)
 		return NULL;
 	struct gs_exports *e = &thread_graphics->exports;
 	android_set_submit_fences_fn = e->device_android_encoder_surface_set_submit_fences;
 	gs_android_encoder_surface_t *backend =
-		e->device_android_encoder_surface_create(thread_graphics->device, window);
+		e->device_android_encoder_surface_create_ex(thread_graphics->device, window, config);
 	if (!backend)
 		return NULL;
 	struct android_surface_wrapper *s = bzalloc(sizeof(*s));
 	s->backend = backend;
 	s->submit = e->device_android_encoder_surface_submit;
+	s->set_levels = e->device_android_encoder_surface_set_hdr_levels;
 	s->destroy = e->device_android_encoder_surface_destroy;
 	return s;
+}
+
+gs_android_encoder_surface_t *gs_android_encoder_surface_create(void *window)
+{
+	const struct gs_android_encoder_surface_config config = {
+		.is_10bit = false,
+		.mode = GS_ANDROID_ENCODER_SURFACE_AUTO,
+		.transfer = GS_ANDROID_ENCODER_TRANSFER_SRGB,
+		.matrix = GS_ANDROID_ENCODER_MATRIX_709,
+		.full_range = false,
+	};
+	return gs_android_encoder_surface_create_ex(window, &config);
+}
+
+void gs_android_encoder_surface_set_hdr_levels(gs_android_encoder_surface_t *surface, float sdr_white_nits,
+					       float hdr_nominal_peak_level)
+{
+	struct android_surface_wrapper *s = surface;
+	if (!s)
+		return;
+	if (s->set_levels)
+		s->set_levels(s->backend, sdr_white_nits, hdr_nominal_peak_level);
 }
 
 bool gs_android_encoder_surface_submit(gs_android_encoder_surface_t *surface, gs_texture_t *texture,
@@ -1490,6 +1515,26 @@ gs_android_external_texture_t *gs_android_external_texture_create(uint32_t width
 	if (!gs_valid("gs_android_external_texture_create") || !width || !height)
 		return NULL;
 	return thread_graphics->exports.device_android_external_texture_create(thread_graphics->device, width, height);
+}
+
+gs_android_external_texture_t *gs_android_external_texture_create_ex(uint32_t width, uint32_t height,
+								     enum gs_color_format format)
+{
+	if (!gs_valid("gs_android_external_texture_create_ex") || !width || !height)
+		return NULL;
+	return thread_graphics->exports.device_android_external_texture_create_ex(thread_graphics->device, width, height,
+										format);
+}
+
+void gs_android_external_texture_set_color_params(gs_android_external_texture_t *texture,
+						  enum gs_android_external_color_mode mode,
+						  float max_over_sdr_white_nits, float hlg_exponent, float hdr_lw,
+						  float hdr_lmax)
+{
+	if (!texture || !gs_valid("gs_android_external_texture_set_color_params"))
+		return;
+	thread_graphics->exports.device_android_external_texture_set_color_params(
+		texture, mode, max_over_sdr_white_nits, hlg_exponent, hdr_lw, hdr_lmax);
 }
 
 uint32_t gs_android_external_texture_get_id(gs_android_external_texture_t *texture)
@@ -2234,6 +2279,51 @@ void gs_present(void)
 
 	graphics->exports.device_present(graphics->device);
 }
+
+#ifdef __ANDROID__
+enum gs_android_present_status gs_android_last_present_status(void)
+{
+	graphics_t *graphics = thread_graphics;
+
+	if (!gs_valid("gs_android_last_present_status"))
+		return GS_ANDROID_PRESENT_NONE;
+
+	return (enum gs_android_present_status)graphics->exports.device_android_last_present_status(
+		graphics->device);
+}
+
+void gs_android_gpu_timer_frame_begin(void)
+{
+	graphics_t *graphics = thread_graphics;
+
+	if (!gs_valid("gs_android_gpu_timer_frame_begin"))
+		return;
+
+	graphics->exports.device_android_gpu_timer_begin(graphics->device);
+}
+
+void gs_android_gpu_timer_frame_end(void)
+{
+	graphics_t *graphics = thread_graphics;
+
+	if (!gs_valid("gs_android_gpu_timer_frame_end"))
+		return;
+
+	graphics->exports.device_android_gpu_timer_end(graphics->device);
+}
+
+void gs_android_gpu_stage_begin(enum gs_android_gpu_stage stage)
+{
+	if (gs_valid("gs_android_gpu_stage_begin"))
+		thread_graphics->exports.device_android_gpu_stage_begin(thread_graphics->device, stage);
+}
+
+void gs_android_gpu_stage_end(enum gs_android_gpu_stage stage)
+{
+	if (gs_valid("gs_android_gpu_stage_end"))
+		thread_graphics->exports.device_android_gpu_stage_end(thread_graphics->device, stage);
+}
+#endif
 
 void gs_flush(void)
 {

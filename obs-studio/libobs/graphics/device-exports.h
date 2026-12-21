@@ -39,6 +39,9 @@ EXPORT void device_leave_context(gs_device_t *device);
 EXPORT void *device_get_device_obj(gs_device_t *device);
 #ifdef __ANDROID__
 EXPORT gs_android_encoder_surface_t *device_android_encoder_surface_create(gs_device_t *, void *);
+EXPORT gs_android_encoder_surface_t *
+device_android_encoder_surface_create_ex(gs_device_t *, void *, const struct gs_android_encoder_surface_config *);
+EXPORT void device_android_encoder_surface_set_hdr_levels(gs_android_encoder_surface_t *, float, float);
 EXPORT bool device_android_encoder_surface_submit(gs_android_encoder_surface_t *, gs_texture_t *, int64_t);
 EXPORT void device_android_encoder_surface_destroy(gs_android_encoder_surface_t *);
 EXPORT void *device_android_fence_create(gs_device_t *);
@@ -46,6 +49,11 @@ EXPORT void device_android_fence_wait_and_destroy(gs_device_t *, void *);
 EXPORT void device_android_fence_destroy(gs_device_t *, void *);
 EXPORT void device_android_encoder_surface_set_submit_fences(void **, void **);
 EXPORT gs_android_external_texture_t *device_android_external_texture_create(gs_device_t *, uint32_t, uint32_t);
+EXPORT gs_android_external_texture_t *device_android_external_texture_create_ex(gs_device_t *, uint32_t, uint32_t,
+										enum gs_color_format);
+EXPORT void device_android_external_texture_set_color_params(gs_android_external_texture_t *,
+							     enum gs_android_external_color_mode, float, float, float,
+							     float);
 EXPORT uint32_t device_android_external_texture_get_id(gs_android_external_texture_t *);
 EXPORT gs_texture_t *device_android_external_texture_render(gs_android_external_texture_t *, const float *);
 EXPORT gs_texture_t *device_android_external_texture_render_fenced(gs_android_external_texture_t *, const float *, int,
@@ -54,6 +62,11 @@ EXPORT gs_texture_t *device_android_external_texture_render_buffer_fenced(gs_and
 									  const float *, int, int *);
 EXPORT bool device_android_external_texture_set_buffer(gs_android_external_texture_t *, void *ahardware_buffer);
 EXPORT void device_android_external_texture_destroy(gs_android_external_texture_t *);
+EXPORT int device_android_last_present_status(gs_device_t *device);
+EXPORT void device_android_gpu_timer_begin(gs_device_t *device);
+EXPORT void device_android_gpu_timer_end(gs_device_t *device);
+EXPORT void device_android_gpu_stage_begin(gs_device_t *device, enum gs_android_gpu_stage stage);
+EXPORT void device_android_gpu_stage_end(gs_device_t *device, enum gs_android_gpu_stage stage);
 #endif
 EXPORT gs_swapchain_t *device_swapchain_create(gs_device_t *device, const struct gs_init_data *data);
 EXPORT void device_resize(gs_device_t *device, uint32_t x, uint32_t y);

@@ -19,11 +19,13 @@
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#include <sys/system_properties.h>
 #include "avc-utils.h"
 #include "hevc-utils.h"
 #include "av1-utils.h"
 #include "encoder-health.h"
 #include "shed-policy.h"
+#include "drop-trace.h"
 #include "color-policy.h"
 
 OBS_DECLARE_MODULE()
@@ -142,6 +144,7 @@ struct encoder {
 	 * submit_budget_us is the per-frame submit time budget, adapted from
 	 * the measured swap cost. */
 	uint64_t dropped_load;
+	uint64_t dropped_repeats;
 	uint64_t submit_budget_us;
 	/* Common-timeline keyframe realignment: after overload shedding drops
 	 * frames, hardware codecs whose I_FRAME_INTERVAL counts submitted frames
@@ -161,6 +164,9 @@ struct encoder {
 	 * transition log line, instead of leaving "did we drop quality?"
 	 * answerable solely from the 5-second progress line. */
 	bool shedding;
+	/* NULL unless debug.obs.mediacodec.drop_trace=1 was read at session
+	 * creation; keeps the default path free of extra allocations/logs. */
+	struct mc_drop_trace *drop_trace;
 };
 
 #define PROGRESS_FORMAT(event) "[android-mediacodec] session=%llu event=" event " codec=%s component=%s submitted=%llu output=%llu delivered=%llu bytes=%llu keyframes=%llu queue=%zu queue_bytes=%zu peak_queue_bytes=%zu swap_avg_us=%llu swap_max_us=%llu dropped_load=%llu elapsed_ms=%llu failed=%d"
@@ -178,6 +184,9 @@ static void progress(struct encoder *e, bool final)
 	const uint64_t swap_max_us = e->swap_max_us;
 	e->swap_us_sum = e->swap_max_us = 0;
 	e->swap_samples = 0;
+	if (final && e->dropped_repeats)
+		mc_log(LOG_INFO, "[android-mediacodec] session=%llu event=backlogged-repeats count=%llu",
+		       (unsigned long long)e->session_id, (unsigned long long)e->dropped_repeats);
 	mc_log(LOG_INFO, final ? PROGRESS_FORMAT("summary") : PROGRESS_FORMAT("progress"),
 	     (unsigned long long)e->session_id, e->format->codec,
 	     e->component ? e->component : "none", (unsigned long long)e->flow.submitted,
@@ -186,6 +195,88 @@ static void progress(struct encoder *e, bool final)
 	     e->peak_queue_bytes, (unsigned long long)swap_avg_us, (unsigned long long)swap_max_us,
 	     (unsigned long long)e->dropped_load, (unsigned long long)elapsed_ms, e->failed);
 	pthread_mutex_unlock(&e->mutex);
+}
+/* Event-side wall clock for aligning a drop line with logcat epoch and
+ * test-harness RPC markers. Only called when a traced drop is emitted. */
+static int64_t mc_realtime_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+		return 0;
+	return (int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+/* Capture the shared per-drop snapshot and advance the trace counters.
+ * Must be called with e->mutex held and e->drop_trace non-NULL. */
+static void drop_trace_capture(struct encoder *e, struct mc_drop_snapshot *s,
+			       enum mc_drop_reason reason, int64_t pts, int64_t ns,
+			       uint64_t sample_ns)
+{
+	s->reason = reason;
+	s->limit_reached = false;
+	s->degraded = e->degraded;
+	s->queued = e->queued;
+	s->queue_bytes = e->queue_bytes;
+	s->swap_samples = e->swap_samples;
+	s->pts = pts;
+	s->pts_ns = ns;
+	s->dropped_load = e->dropped_load;
+	s->pending = e->flow.submitted > e->flow.output ? e->flow.submitted - e->flow.output : 0;
+	s->soft_limit = mc_shed_soft_limit(e->degraded);
+	s->submitted = e->flow.submitted;
+	s->output = e->flow.output;
+	s->swap_avg_us = e->swap_samples ? e->swap_us_sum / e->swap_samples : 0;
+	s->swap_max_us = e->swap_max_us;
+	s->t_sample_ns = sample_ns;
+	s->submit_us = 0;
+	s->busy_ms = 0;
+	s->emit = mc_drop_trace_record(e->drop_trace, reason, &s->limit_reached);
+	s->trace_seq = e->drop_trace->emitted;
+	s->traced = e->drop_trace->emitted;
+	s->suppressed = e->drop_trace->suppressed;
+}
+static void drop_trace_limit_log(const struct encoder *e, const struct mc_drop_snapshot *s)
+{
+	mc_log(LOG_WARNING,
+	       "[android-mediacodec] session=%llu event=drop-trace-limit limit=%u traced=%u suppressed=%u dropped_load=%llu",
+	       (unsigned long long)e->session_id, (unsigned)MC_DROP_TRACE_LIMIT, (unsigned)s->traced,
+	       (unsigned)s->suppressed, (unsigned long long)s->dropped_load);
+}
+/* Shared logger for both drop paths; must be called with e->mutex unlocked. */
+static void drop_trace_log(const struct encoder *e, const struct mc_drop_snapshot *s)
+{
+	if (!s->emit && !s->limit_reached)
+		return;
+	const int64_t epoch_ms = mc_realtime_ms();
+	if (s->emit) {
+		char detail[64] = "";
+		if (s->reason == MC_DROP_REASON_SUBMIT_BUSY)
+			snprintf(detail, sizeof(detail), " submit_us=%llu busy_ms=%llu",
+				 (unsigned long long)s->submit_us, (unsigned long long)s->busy_ms);
+		mc_log(LOG_WARNING,
+		       "[android-mediacodec] session=%llu event=drop reason=%s pts=%lld pts_ns=%lld dropped_load=%llu pending=%llu soft_limit=%llu degraded=%d queued=%zu queue_bytes=%zu submitted=%llu output=%llu swap_samples=%u swap_avg_us=%llu swap_max_us=%llu t_sample_ns=%llu t_epoch_ms=%lld trace_seq=%u%s",
+		       (unsigned long long)e->session_id, mc_drop_reason_name(s->reason),
+		       (long long)s->pts, (long long)s->pts_ns, (unsigned long long)s->dropped_load,
+		       (unsigned long long)s->pending, (unsigned long long)s->soft_limit, s->degraded,
+		       s->queued, s->queue_bytes, (unsigned long long)s->submitted,
+		       (unsigned long long)s->output, (unsigned)s->swap_samples,
+		       (unsigned long long)s->swap_avg_us, (unsigned long long)s->swap_max_us,
+		       (unsigned long long)s->t_sample_ns, (long long)epoch_ms, (unsigned)s->trace_seq,
+		       detail);
+	}
+	if (s->limit_reached)
+		drop_trace_limit_log(e, s);
+}
+static void drop_trace_summary(const struct encoder *e)
+{
+	if (!e->drop_trace)
+		return;
+	const struct mc_drop_trace *t = e->drop_trace;
+	mc_log(LOG_INFO,
+	       "[android-mediacodec] session=%llu event=drop-trace-summary codec=%s component=%s fps_num=%d budget_us=%llu dropped_load=%llu gate=%u busy=%u traced=%u suppressed=%u limit=%u",
+	       (unsigned long long)e->session_id, e->format->codec, e->component ? e->component : "none",
+	       e->fps_num, (unsigned long long)e->submit_budget_us,
+	       (unsigned long long)e->dropped_load, (unsigned)t->gate, (unsigned)t->busy,
+	       (unsigned)t->emitted, (unsigned)t->suppressed, (unsigned)MC_DROP_TRACE_LIMIT);
 }
 static void fail(struct encoder *e, const char *message)
 {
@@ -678,6 +769,8 @@ static void destroy(void *data)
 	}
 	bfree(e->current);
 	progress(e, true);
+	drop_trace_summary(e);
+	bfree(e->drop_trace);
 	bfree(e->component);
 	bfree(e->extra);
 	bfree(e->pending_config);
@@ -776,8 +869,10 @@ static void set_hdr10_metadata(AMediaFormat *format)
 {
 	float peak = obs_get_video_hdr_nominal_peak_level();
 	const uint16_t nits = peak > 0.f && peak <= 10000.f ? (uint16_t)peak : 1000;
-	/* CTA-861.3 static metadata type 1, with Rec.2020 primaries and D65 white. */
-	const uint16_t values[] = {35400, 14600, 8500, 39850, 6550, 2300, 15635, 16450, nits, 0, nits, nits};
+	/* CTA-861.3 static metadata type 1, with Display P3 primaries and D65
+	 * white to match the container mastering metadata written by
+	 * obs-ffmpeg/ffmpeg-mux (ffmpeg-mux.c). */
+	const uint16_t values[] = {34000, 16000, 13250, 34500, 7500, 3000, 15635, 16450, nits, 0, nits, nits};
 	uint8_t data[1 + sizeof(values)] = {0};
 	for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
 		data[1 + i * 2] = (uint8_t)values[i];
@@ -833,7 +928,8 @@ static const char *input_mode_label(enum mc_input_mode mode)
 }
 
 static bool start_candidate(struct encoder *e, const char *component, int w, int h, int query_num, int keyint,
-			    int control_value, int32_t input_color_format, bool relaxed, const char *mismatch)
+			    int control_value, int32_t input_color_format, bool relaxed, const char *mismatch,
+			    enum gs_android_encoder_surface_mode surface_mode)
 {
 	const char *fail_stage = "createCodecByName";
 	media_status_t fail_status = AMEDIA_OK;
@@ -895,19 +991,47 @@ static bool start_candidate(struct encoder *e, const char *component, int w, int
 			fail_status = status;
 			goto error;
 		}
-		obs_enter_graphics();
-		e->surface = gs_android_encoder_surface_create(e->window);
-		obs_leave_graphics();
-		if (!e->surface) {
-			fail_stage = "encoder_surface_create";
-			goto error;
-		}
-		if (e->color_range == MC_COLOR_RANGE_FULL) {
+		if (e->format->p010) {
+			const int32_t dataspace = mc_dataspace(e->color_standard, e->color_transfer, e->color_range);
+			if (ANativeWindow_setBuffersDataSpace(e->window, dataspace) != 0) {
+				mc_log(LOG_WARNING,
+				       "[android-mediacodec] ANativeWindow_setBuffersDataSpace(0x%08x) rejected for %s",
+				       dataspace, component);
+				fail_stage = "setBuffersDataSpace";
+				goto error;
+			}
+		} else if (e->color_range == MC_COLOR_RANGE_FULL) {
 			const int32_t dataspace = mc_dataspace(e->color_standard, e->color_transfer, e->color_range);
 			if (ANativeWindow_setBuffersDataSpace(e->window, dataspace) != 0)
 				mc_log(LOG_WARNING,
 				       "[android-mediacodec] ANativeWindow_setBuffersDataSpace(0x%08x) rejected for %s",
 				       dataspace, component);
+		}
+		obs_enter_graphics();
+		if (e->format->p010) {
+			struct gs_android_encoder_surface_config cfg = {
+				.is_10bit = true,
+				.mode = surface_mode,
+				.transfer = e->colorspace == VIDEO_CS_2100_PQ
+						    ? GS_ANDROID_ENCODER_TRANSFER_PQ
+						    : (e->colorspace == VIDEO_CS_2100_HLG
+							       ? GS_ANDROID_ENCODER_TRANSFER_HLG
+							       : GS_ANDROID_ENCODER_TRANSFER_SRGB),
+				.matrix = (e->colorspace == VIDEO_CS_2100_PQ ||
+					   e->colorspace == VIDEO_CS_2100_HLG)
+						  ? GS_ANDROID_ENCODER_MATRIX_2020
+						  : (e->colorspace == VIDEO_CS_601 ? GS_ANDROID_ENCODER_MATRIX_601
+										   : GS_ANDROID_ENCODER_MATRIX_709),
+				.full_range = e->color_range == MC_COLOR_RANGE_FULL,
+			};
+			e->surface = gs_android_encoder_surface_create_ex(e->window, &cfg);
+		} else {
+			e->surface = gs_android_encoder_surface_create(e->window);
+		}
+		obs_leave_graphics();
+		if (!e->surface) {
+			fail_stage = "encoder_surface_create";
+			goto error;
 		}
 		e->input_mode = MC_INPUT_SURFACE;
 	} else {
@@ -1046,26 +1170,49 @@ static bool try_start_candidates(struct encoder *e, int w, int h, int query_num,
 			 * complexity range: probe real AMediaCodec_configure() to decide. */
 			supported = true;
 		}
-		if (supported && controls_ok && quality)
+		if (supported && controls_ok && e->mode == 0) {
+			/* Align CQ quality tiers with upstream desktop OBS Simple Output
+			 * (Apple VideoToolbox 0..100: Small=50, HQ=70; x264/NVENC CRF 23/16).
+			 * Mapping High(3) to 100% hits QP=0 (lossless, 100+ Mbps) on 0..100
+			 * encoders such as c2.xring.hevc.encoder. */
+			static const int cq_pct[4] = {50, 30, 50, 70};
+			control_value = (int)(low + ((high - low) * cq_pct[quality] + 50) / 100);
+		} else if (supported && controls_ok && quality) {
 			control_value = (int)(low + ((high - low) * (quality - 1) + 1) / 2);
-		else if (supported && controls_ok && e->mode == 0)
-			control_value = (int)(low + (high - low) / 2);
+		}
 		mc_log(LOG_INFO,
 		       "[android-mediacodec] component=%s mode=%d control=%d range=%lld..%lld controls_ok=%d try=%d",
 		       component, e->mode, control_value, (long long)low, (long long)high, controls_ok, supported);
 		bool started = false;
 		if (supported) {
-			if (e->format->p010)
+			if (e->format->p010) {
+				if (raw_yuv) {
+					started = start_candidate(e, component, w, h, query_num, keyint,
+								  control_value, MC_COLOR_P010, relaxed, mismatch,
+								  GS_ANDROID_ENCODER_SURFACE_AUTO);
+				} else {
+					/* Try RGB10 first, then retry on a fresh codec and
+					 * fresh createInputSurface window with YUV10. */
+					started = start_candidate(e, component, w, h, query_num, keyint,
+								  control_value, MC_COLOR_SURFACE, relaxed, mismatch,
+								  GS_ANDROID_ENCODER_SURFACE_RGB10);
+					if (!started)
+						started = start_candidate(e, component, w, h, query_num,
+									  keyint, control_value, MC_COLOR_SURFACE,
+									  relaxed, mismatch,
+									  GS_ANDROID_ENCODER_SURFACE_YUV10);
+				}
+			} else if (!raw_yuv)
 				started = start_candidate(e, component, w, h, query_num, keyint, control_value,
-							  MC_COLOR_P010, relaxed, mismatch);
-			else if (!raw_yuv)
-				started = start_candidate(e, component, w, h, query_num, keyint, control_value,
-							  MC_COLOR_SURFACE, relaxed, mismatch);
+							  MC_COLOR_SURFACE, relaxed, mismatch,
+							  GS_ANDROID_ENCODER_SURFACE_AUTO);
 			else
 				started = start_candidate(e, component, w, h, query_num, keyint, control_value,
-							  MC_COLOR_YUV420_SEMIPLANAR, relaxed, mismatch) ||
+							  MC_COLOR_YUV420_SEMIPLANAR, relaxed, mismatch,
+							  GS_ANDROID_ENCODER_SURFACE_AUTO) ||
 					  start_candidate(e, component, w, h, query_num, keyint, control_value,
-							  MC_COLOR_YUV420_PLANAR, relaxed, mismatch);
+							  MC_COLOR_YUV420_PLANAR, relaxed, mismatch,
+							  GS_ANDROID_ENCODER_SURFACE_AUTO);
 		}
 		bfree(component);
 		bfree(mismatch);
@@ -1166,6 +1313,13 @@ static void *create(obs_data_t *s, obs_encoder_t *obs)
 	e->submit_budget_us = (uint64_t)e->fps_den * 2000000ULL / (uint64_t)query_num;
 	if (e->submit_budget_us < 4000)
 		e->submit_budget_us = 4000;
+	/* Read the debug trace property once per session; default is off with no
+	 * allocation, per-frame property reads, or extra routine logs. Read after
+	 * fps/budget are set so the session summary always has valid values. */
+	char drop_trace_value[PROP_VALUE_MAX] = {0};
+	if (__system_property_get(MC_DROP_TRACE_PROPERTY, drop_trace_value) > 0 &&
+	    strcmp(drop_trace_value, "1") == 0)
+		e->drop_trace = bzalloc(sizeof(*e->drop_trace));
 	/* Hard abort depth: 5 seconds of unconsumed frames. Capped at
 	 * MAX_QUEUED because the output packet queue cannot absorb more -- a
 	 * deeper input backlog could only ever overflow the output queue,
@@ -1208,9 +1362,30 @@ static void *create(obs_data_t *s, obs_encoder_t *obs)
 	e->keyint_pts = keyint_frames > 0 ? keyint_frames * base_den : 0;
 	e->last_kf_realign_slot = -1;
 	if (e->format->p010) {
-		try_start_candidates(e, w, h, query_num, keyint, (int)quality, false);
+		const bool try_surface = obs_encoder_gpu_encode_available(obs);
+		bool surface_range_rejected = false;
+		if (try_surface) {
+			try_start_candidates(e, w, h, query_num, keyint, (int)quality, false);
+			surface_range_rejected = e->range_rejected;
+		}
+		if (!e->started) {
+			e->range_rejected = false;
+			if (try_surface)
+				mc_log(LOG_WARNING,
+				       "[android-mediacodec] Surface direct encoding failed for %s (%dx%d range=%d); falling back to ByteBuffer P010",
+				       e->format->codec, w, h, e->color_range);
+			if (try_start_candidates(e, w, h, query_num, keyint, (int)quality, true)) {
+				obs_encoder_fallback_to_raw(obs);
+				mc_log(LOG_INFO,
+				       "[android-mediacodec] session=%llu event=bytebuffer-fallback codec=%s input=%s",
+				       (unsigned long long)e->session_id, e->format->codec,
+				       input_mode_label(e->input_mode));
+			} else if (surface_range_rejected && !e->range_rejected) {
+				e->range_rejected = true;
+			}
+		}
 	} else {
-		const bool try_surface = (obs_encoder_get_caps(obs) & OBS_ENCODER_CAP_PASS_TEXTURE) != 0;
+		const bool try_surface = obs_encoder_gpu_encode_available(obs);
 		bool surface_range_rejected = false;
 		if (try_surface) {
 			try_start_candidates(e, w, h, query_num, keyint, (int)quality, false);
@@ -1363,9 +1538,10 @@ static enum submit_result submit_yuv(struct encoder *e, const struct encoder_fra
 		       ? SUBMIT_OK : SUBMIT_FAILED;
 }
 
-static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct encoder_frame *frame, int64_t pts,
+static bool encode_frame(struct encoder *e, struct encoder_texture *input, const struct encoder_frame *frame, int64_t pts,
 			 struct encoder_packet *packet, bool *received)
 {
+	gs_texture_t *texture = input ? input->tex[0] : NULL;
 	*received = false;
 	pthread_mutex_lock(&e->mutex);
 	bool failed = e->failed || e->stopping;
@@ -1386,6 +1562,7 @@ static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct 
 	 * keeps the connection alive and lets the encoder catch up. The hard
 	 * limit below stays as a last resort only. */
 	const uint64_t gate_now = os_gettime_ns();
+	struct mc_drop_snapshot drop = {0};
 	pthread_mutex_lock(&e->mutex);
 	/* While shedding we do not submit, so `degraded` can never decay through
 	 * the normal "submit was fast" path; the retry window is the only exit. */
@@ -1396,24 +1573,41 @@ static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct 
 	 * backlog sat at 0-2 frames for a full minute while eglSwapBuffers was
 	 * already 36-44ms, and then jumped straight to the hard limit. */
 	const uint64_t soft_limit = mc_shed_soft_limit(e->degraded);
-	const bool shed = mc_shed_decide(pending_now, e->degraded, soft_limit);
+	const bool overloaded = mc_shed_decide(pending_now, e->degraded, soft_limit);
+	/* Do not spend another Surface swap on an out-of-date repeat at the
+	 * expense of fresh frames. Keep scheduled sync points, drain packets
+	 * and let libobs advance PTS exactly as for other load drops. */
+	const bool stale_repeat = !overloaded && input && input->android_backlogged_repeat &&
+				  pts > 0 && (e->keyint_pts <= 0 || pts % e->keyint_pts != 0);
+	const bool shed = overloaded || stale_repeat;
 	if (shed) {
 		e->dropped_load++;
+		if (stale_repeat)
+			e->dropped_repeats++;
+		else if (input)
+			input->android_dropped_overload = true;
 		e->keyframe_realign_needed = true;
+		if (e->drop_trace) {
+			const enum mc_drop_reason reason = stale_repeat ? MC_DROP_REASON_BACKLOGGED_REPEAT
+								     : mc_drop_gate_reason(pending_now, soft_limit);
+			drop_trace_capture(e, &drop, reason, pts, ns, gate_now);
+		}
 	}
-	const bool shed_changed = e->shedding != shed;
-	e->shedding = shed;
+	const bool shed_changed = e->shedding != overloaded;
+	e->shedding = overloaded;
 	const uint64_t shed_dropped = e->dropped_load;
 	const int shed_degraded = e->degraded;
 	pthread_mutex_unlock(&e->mutex);
 	/* One line per state edge, so "did we drop quality, and when" is
 	 * answerable from the log without diffing two 5-second progress lines. */
 	if (shed_changed)
-		mc_log(shed ? LOG_WARNING : LOG_INFO,
+		mc_log(overloaded ? LOG_WARNING : LOG_INFO,
 			"[android-mediacodec] session=%llu event=%s codec=%s pending=%llu degraded=%d dropped_load=%llu",
-			(unsigned long long)e->session_id, shed ? "shedding" : "recovered",
+			(unsigned long long)e->session_id, overloaded ? "shedding" : "recovered",
 			e->format->codec, (unsigned long long)pending_now, shed_degraded,
 			(unsigned long long)shed_dropped);
+	if (drop.emit || drop.limit_reached)
+		drop_trace_log(e, &drop);
 	if (shed) {
 		/* Keep draining while shedding: the codec is still producing packets
 		 * for frames submitted before the backlog appeared. Skipping
@@ -1465,8 +1659,13 @@ static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct 
 	enum submit_result submitted;
 	if (frame)
 		submitted = submit_yuv(e, frame, ns);
-	else
+	else {
+		if (e->format->p010)
+			gs_android_encoder_surface_set_hdr_levels(e->surface,
+								 obs_get_video_sdr_white_level(),
+								 obs_get_video_hdr_nominal_peak_level());
 		submitted = gs_android_encoder_surface_submit(e->surface, texture, ns) ? SUBMIT_OK : SUBMIT_FAILED;
+	}
 	if (realign_slot > 0 && submitted == SUBMIT_OK) {
 		e->last_kf_realign_slot = realign_slot;
 		e->keyframe_realign_needed = false;
@@ -1506,7 +1705,16 @@ static bool encode_frame(struct encoder *e, gs_texture_t *texture, const struct 
 		}
 		pthread_mutex_lock(&e->mutex);
 		e->dropped_load++;
+		if (input)
+			input->android_dropped_overload = true;
+		if (e->drop_trace) {
+			drop_trace_capture(e, &drop, MC_DROP_REASON_SUBMIT_BUSY, pts, ns, now);
+			drop.submit_us = submit_us;
+			drop.busy_ms = (now - e->input_busy_since_ns) / 1000000ULL;
+		}
 		pthread_mutex_unlock(&e->mutex);
+		if (drop.emit || drop.limit_reached)
+			drop_trace_log(e, &drop);
 		bool result = take_packet(e, packet, received, false);
 		progress(e, false);
 		return result;
@@ -1537,7 +1745,7 @@ static bool encode(void *data, struct encoder_texture *t, int64_t pts, uint64_t 
 {
 	UNUSED_PARAMETER(lock_key);
 	UNUSED_PARAMETER(next_key);
-	return encode_frame(data, t ? t->tex[0] : NULL, NULL, pts, packet, received);
+	return encode_frame(data, t, NULL, pts, packet, received);
 }
 
 static bool encode_raw(void *data, struct encoder_frame *frame, struct encoder_packet *packet, bool *received)
@@ -1637,8 +1845,8 @@ static struct obs_encoder_info encoder_info = {
 	.encode_raw_flush = flush,
 	.encode_texture2 = encode,
 	.encode_texture_flush = flush,
-	.caps = OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_PASS_TEXTURE_RGB | OBS_ENCODER_CAP_DYN_BITRATE |
-		OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE,
+	.caps = OBS_ENCODER_CAP_PASS_TEXTURE | OBS_ENCODER_CAP_PASS_TEXTURE_RGB |
+		OBS_ENCODER_CAP_DYN_BITRATE | OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE,
 };
 static bool encoder_available(const struct codec_spec *format, int profile)
 {
@@ -1666,10 +1874,8 @@ bool obs_module_load(void)
 		info.codec = format->codec;
 		info.type_data = (void *)format;
 		if (format->p010) {
-			info.caps = OBS_ENCODER_CAP_DYN_BITRATE | OBS_ENCODER_CAP_MULTITRACK_DYN_BITRATE;
-			info.encode_texture2 = NULL;
-			info.encode_texture_flush = NULL;
 			info.get_video_info = p010_video_info;
+			info.caps |= OBS_ENCODER_CAP_PASS_TEXTURE_RGB16F;
 		}
 		obs_register_encoder(&info);
 	}

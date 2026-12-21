@@ -209,12 +209,31 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 	androidKeepAliveWatchdog->setInterval(1000);
 	connect(androidKeepAliveWatchdog, &QTimer::timeout, this, [this] { SyncAndroidKeepAlive(); });
 
-	// A visible preview follows the video clock, including while an output is active.
+	// Temporary focus loss (ApplicationInactive) should not hide the preview.
 	auto syncPreviewVisibility = [this] {
-		if (ui && ui->preview)
-			obs_display_set_android_background_paused(ui->preview->GetDisplay(),
-							  QGuiApplication::applicationState() != Qt::ApplicationActive);
+		if (ui && ui->preview) {
+			const auto appState = QGuiApplication::applicationState();
+			const bool bgPaused =
+				(appState == Qt::ApplicationSuspended || appState == Qt::ApplicationHidden);
+			if (!bgPaused && !ui->preview->GetDisplay() && ui->preview->isVisible())
+				ui->preview->CreateDisplay();
+			obs_display_set_android_background_paused(ui->preview->GetDisplay(), bgPaused);
+			if (!bgPaused && androidRequestFloatingZOrderSync)
+				androidRequestFloatingZOrderSync();
+		}
 	};
+	androidRequestFloatingZOrderSync = obsAndroidCreateFloatingZOrderSync(this, [this]() {
+		auto retryLater = [self = QPointer<OBSBasic>(this)]() {
+			if (self && self->androidRequestFloatingZOrderSync)
+				self->androidRequestFloatingZOrderSync();
+		};
+		for (OBSProjector *p : projectors) {
+			if (p && p->isVisible() && p->GetMonitor() == -1)
+				obsAndroidEnsureFloatingAboveMain(this, p, retryLater);
+		}
+		if (stats && stats->isVisible())
+			obsAndroidEnsureFloatingAboveMain(this, stats, retryLater);
+	});
 	connect(ui->preview, &OBSQTDisplay::DisplayCreated, this, syncPreviewVisibility);
 
 	// Output signals can arrive before libobs clears output->active. Reconcile
@@ -1495,6 +1514,9 @@ void OBSBasic::OBSInit()
 	disableSaving--;
 
 	auto addDisplay = [this](OBSQTDisplay *window) {
+#ifdef __ANDROID__
+		obs_display_set_android_main_preview(window->GetDisplay());
+#endif
 		obs_display_add_draw_callback(window->GetDisplay(), OBSBasic::RenderMain, this);
 
 		struct obs_video_info ovi;
@@ -2207,22 +2229,8 @@ bool OBSBasic::nativeEvent(const QByteArray &, void *message, qintptr *)
 void OBSBasic::changeEvent(QEvent *event)
 {
 #ifdef __ANDROID__
-	if (event->type() == QEvent::ActivationChange && isActiveWindow()) {
-		/* On Android, all Qt top-level windows share one Activity and OBSBasic
-		 * fills the entire screen. Raising OBSBasic on touch or preview box-select
-		 * would otherwise bury floating windowed projectors and the floating stats
-		 * window behind OBSBasic with no taskbar to bring them back. */
-		QTimer::singleShot(0, this, [this]() {
-			if (!isActiveWindow() || QApplication::activeModalWidget() ||
-			    QApplication::activePopupWidget())
-				return;
-			for (OBSProjector *p : projectors) {
-				if (p && p->isVisible() && p->GetMonitor() == -1)
-					p->raise();
-			}
-			if (stats && stats->isVisible())
-				stats->raise();
-		});
+	if (event->type() == QEvent::ActivationChange && isActiveWindow() && androidRequestFloatingZOrderSync) {
+		androidRequestFloatingZOrderSync();
 	}
 #endif
 	if (event->type() == QEvent::WindowStateChange) {

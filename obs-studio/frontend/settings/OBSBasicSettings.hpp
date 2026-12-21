@@ -217,6 +217,7 @@ private:
 
 	void UpdateColorFormatSpaceWarning();
 #ifdef __ANDROID__
+	QComboBox *androidUiRefreshRate = nullptr;
 	QCheckBox *keepScreenOnDuringCapture = nullptr;
 	QCheckBox *notificationQuickActions = nullptr;
 	QCheckBox *floatingControlsEnabled = nullptr;
@@ -252,8 +253,8 @@ private:
 	QString lastService;
 	QString protocol;
 	QString lastCustomServer;
-	int prevLangIndex;
-	bool prevBrowserAccel;
+	int prevLangIndex = -1;
+	bool prevBrowserAccel = false;
 
 	void ServiceChanged(bool resetFields = false);
 	QString FindProtocol();
