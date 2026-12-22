@@ -3,6 +3,8 @@
 #include "OBSAndroidDisplay.hpp"
 #include <QActionGroup>
 #include <QJniObject>
+#include <QPointer>
+#include <QTimer>
 #include <utility/AndroidJniContext.hpp>
 #include <utility/android-window-fit.hpp>
 #endif
@@ -610,6 +612,15 @@ void OBSProjector::SyncAndroidImmersive(bool forceOff)
 	if (want) {
 		if (g_androidImmersiveCount++ == 0)
 			androidSetImmersive(true);
+		/* Qt resets the system bars while the window is still being shown, so hide them again
+		 * a moment later, once the window has settled. */
+		for (const int delayMs : {150, 500, 1200}) {
+			QPointer<OBSProjector> self(this);
+			QTimer::singleShot(delayMs, this, [self]() {
+				if (self && self->androidImmersive)
+					androidSetImmersive(true);
+			});
+		}
 	} else if (g_androidImmersiveCount > 0 && --g_androidImmersiveCount == 0) {
 		androidSetImmersive(false);
 	}
@@ -755,7 +766,9 @@ bool OBSProjector::event(QEvent *event)
 		ClearAndroidTouchState();
 	}
 	/* Dialogs and the soft keyboard can bring the bars back; hide them again when we regain focus. */
-	if (evType == QEvent::WindowActivate && androidImmersive)
+	if (androidImmersive && (evType == QEvent::WindowActivate || evType == QEvent::Show ||
+				 evType == QEvent::Resize || evType == QEvent::WindowStateChange ||
+				 evType == QEvent::ApplicationActivate))
 		androidSetImmersive(true);
 	return OBSQTDisplay::event(event);
 }
