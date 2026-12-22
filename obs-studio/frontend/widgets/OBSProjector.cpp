@@ -617,8 +617,14 @@ void OBSProjector::SyncAndroidImmersive(bool forceOff)
 		for (const int delayMs : {150, 500, 1200}) {
 			QPointer<OBSProjector> self(this);
 			QTimer::singleShot(delayMs, this, [self]() {
-				if (self && self->androidImmersive)
-					androidSetImmersive(true);
+				if (!self || !self->androidImmersive)
+					return;
+				androidSetImmersive(true);
+				/* Once the bars are gone the usable screen grows; follow it. */
+				if (QScreen *screen = QGuiApplication::primaryScreen()) {
+					if (self->geometry() != screen->geometry())
+						self->setGeometry(screen->geometry());
+				}
 			});
 		}
 	} else if (g_androidImmersiveCount > 0 && --g_androidImmersiveCount == 0) {
