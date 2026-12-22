@@ -65,6 +65,10 @@ private:
 	void SyncAndroidChromeState();
 	int HitTestAndroidDrag(const QPoint &pos) const;
 	void CenterAndroidWindowedProjector();
+	/* Phone-screen fullscreen projector: hide system bars and fill the screen. */
+	bool androidImmersive = false;
+	std::atomic<bool> androidFullPhone{false};
+	void SyncAndroidImmersive(bool forceOff = false);
 	static void DrawAndroidWindowChrome(uint32_t cx, uint32_t cy, float dpr);
 #endif
 	ProjectorType type = ProjectorType::Source;

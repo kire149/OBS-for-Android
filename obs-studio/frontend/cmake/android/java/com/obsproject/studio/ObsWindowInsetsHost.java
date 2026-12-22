@@ -12,6 +12,8 @@ import android.view.RoundedCorner;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -27,6 +29,79 @@ public final class ObsWindowInsetsHost {
     private static final float EDGE_RIM_DP = 6.0f;
 
     private ObsWindowInsetsHost() {}
+
+    /* Previous values, kept so leaving immersive mode restores exactly what the theme host set. */
+    private static int savedLegacyFlags = Integer.MIN_VALUE;
+    private static int savedCutoutMode = Integer.MIN_VALUE;
+
+    /**
+     * Hides (or restores) the status bar and the navigation buttons for a full-screen projector.
+     * Bars come back only briefly after an edge swipe and hide again on their own. Safe to call from
+     * any thread and safe to call repeatedly with the same value.
+     */
+    public static void setImmersive(final Activity activity, final boolean enable) {
+        if (activity == null)
+            return;
+        if (Looper.myLooper() == Looper.getMainLooper())
+            applyImmersive(activity, enable);
+        else
+            UI_HANDLER.post(() -> applyImmersive(activity, enable));
+    }
+
+    private static void applyImmersive(Activity activity, boolean enable) {
+        Window window = activity.getWindow();
+        if (window == null)
+            return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                WindowManager.LayoutParams lp = window.getAttributes();
+                if (enable) {
+                    if (savedCutoutMode == Integer.MIN_VALUE)
+                        savedCutoutMode = lp.layoutInDisplayCutoutMode;
+                    lp.layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                    window.setAttributes(lp);
+                } else if (savedCutoutMode != Integer.MIN_VALUE) {
+                    lp.layoutInDisplayCutoutMode = savedCutoutMode;
+                    window.setAttributes(lp);
+                    savedCutoutMode = Integer.MIN_VALUE;
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowInsetsController controller = window.getInsetsController();
+                if (controller == null)
+                    return;
+                if (enable) {
+                    controller.setSystemBarsBehavior(
+                            WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    controller.hide(WindowInsets.Type.systemBars());
+                } else {
+                    controller.show(WindowInsets.Type.systemBars());
+                }
+            } else {
+                View decor = window.getDecorView();
+                if (decor == null)
+                    return;
+                if (enable) {
+                    if (savedLegacyFlags == Integer.MIN_VALUE)
+                        savedLegacyFlags = decor.getSystemUiVisibility();
+                    decor.setSystemUiVisibility(savedLegacyFlags
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+                } else if (savedLegacyFlags != Integer.MIN_VALUE) {
+                    decor.setSystemUiVisibility(savedLegacyFlags);
+                    savedLegacyFlags = Integer.MIN_VALUE;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Never let a display quirk crash the projector.
+        }
+    }
 
     public static int[] getSafeInsetsPx(Activity activity, View targetView) {
         if (activity == null)

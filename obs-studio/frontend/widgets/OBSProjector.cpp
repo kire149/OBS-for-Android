@@ -1,7 +1,9 @@
 #include "OBSProjector.hpp"
 #ifdef __ANDROID__
 #include "OBSAndroidDisplay.hpp"
+#include <QActionGroup>
 #include <QJniObject>
+#include <utility/AndroidJniContext.hpp>
 #include <utility/android-window-fit.hpp>
 #endif
 
@@ -26,6 +28,77 @@
 static QList<OBSProjector *> multiviewProjectors;
 
 static bool updatingMultiview = false, mouseSwitching, transitionOnDoubleClick;
+
+#ifdef __ANDROID__
+namespace {
+/* How a full-screen projector on the phone's own screen is scaled. */
+enum AndroidScaleMode {
+	AndroidScaleFit = 0,     /* keep the whole picture, black bars when the shapes differ */
+	AndroidScaleFill = 1,    /* cover the whole screen, crop what spills over (default) */
+	AndroidScaleStretch = 2, /* cover the whole screen, distort the picture */
+};
+
+constexpr const char *kAndroidScaleKey = "ProjectorAndroidScaleMode";
+
+/* Shared by every projector. Written on the UI thread, read on the render thread. */
+std::atomic<int> g_androidScaleMode{AndroidScaleFill};
+
+/* Number of projectors currently asking for hidden system bars. UI thread only. */
+int g_androidImmersiveCount = 0;
+
+int androidLoadScaleMode()
+{
+	config_t *cfg = App()->GetUserConfig();
+	if (!cfg || !config_has_user_value(cfg, "BasicWindow", kAndroidScaleKey))
+		return AndroidScaleFill;
+	const int v = static_cast<int>(config_get_int(cfg, "BasicWindow", kAndroidScaleKey));
+	return (v >= AndroidScaleFit && v <= AndroidScaleStretch) ? v : AndroidScaleFill;
+}
+
+void androidSetScaleMode(int mode)
+{
+	if (mode < AndroidScaleFit || mode > AndroidScaleStretch)
+		return;
+	g_androidScaleMode.store(mode, std::memory_order_relaxed);
+	if (config_t *cfg = App()->GetUserConfig()) {
+		config_set_int(cfg, "BasicWindow", kAndroidScaleKey, mode);
+		config_save_safe(cfg, "tmp", nullptr);
+	}
+}
+
+void androidSetImmersive(bool on)
+{
+	const QJniObject activity = obsAndroidActivity();
+	if (!activity.isValid())
+		return;
+	QJniObject::callStaticMethod<void>("com/obsproject/studio/ObsWindowInsetsHost", "setImmersive",
+					   "(Landroid/app/Activity;Z)V", activity.object(),
+					   static_cast<jboolean>(on));
+}
+
+/* Picks the viewport for drawing a (targetCX x targetCY) picture into a (cx x cy) window.
+ * Fit leaves x/y/newCX/newCY exactly as the caller computed them. Fill may return a viewport
+ * larger than the window and with a negative origin, which simply gets clipped by the screen. */
+void androidProjectorRegion(int mode, int cx, int cy, int targetCX, int targetCY, int &x, int &y, int &newCX,
+			    int &newCY)
+{
+	if (cx <= 0 || cy <= 0 || targetCX <= 0 || targetCY <= 0)
+		return;
+	if (mode == AndroidScaleStretch) {
+		x = 0;
+		y = 0;
+		newCX = cx;
+		newCY = cy;
+	} else if (mode == AndroidScaleFill) {
+		const double s = std::max(double(cx) / double(targetCX), double(cy) / double(targetCY));
+		newCX = std::max(cx, int(std::ceil(s * double(targetCX))));
+		newCY = std::max(cy, int(std::ceil(s * double(targetCY))));
+		x = (cx - newCX) / 2;
+		y = (cy - newCY) / 2;
+	}
+}
+} // namespace
+#endif
 
 /* 新窗口投影仪的默认尺寸。
  *
@@ -64,6 +137,9 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 	}
 
 	isAlwaysOnTop = config_get_bool(App()->GetUserConfig(), "BasicWindow", "ProjectorAlwaysOnTop");
+#ifdef __ANDROID__
+	g_androidScaleMode.store(androidLoadScaleMode(), std::memory_order_relaxed);
+#endif
 
 	if (isAlwaysOnTop) {
 		setWindowFlags(Qt::WindowStaysOnTopHint);
@@ -174,6 +250,9 @@ OBSProjector::OBSProjector(QWidget *widget, obs_source_t *source_, int monitor, 
 
 OBSProjector::~OBSProjector()
 {
+#ifdef __ANDROID__
+	SyncAndroidImmersive(true);
+#endif
 	sigs.clear();
 
 	bool isMultiview = type == ProjectorType::Multiview;
@@ -206,6 +285,7 @@ void OBSProjector::SetMonitor(int monitor, int androidDisplayId)
 				hide();
 				SetAndroidExternalDisplay(ext.displayId, QSize(ext.width, ext.height),
 							  [this]() { OBSBasic::Get()->DeleteProjector(this); });
+				SyncAndroidImmersive();
 				return;
 			}
 		}
@@ -222,6 +302,7 @@ void OBSProjector::SetMonitor(int monitor, int androidDisplayId)
 			hide();
 			SetAndroidExternalDisplay(ext.displayId, QSize(ext.width, ext.height),
 						  [this]() { OBSBasic::Get()->DeleteProjector(this); });
+			SyncAndroidImmersive();
 			return;
 		}
 		return;
@@ -237,6 +318,7 @@ void OBSProjector::SetMonitor(int monitor, int androidDisplayId)
 		show();
 	}
 	SyncAndroidChromeState();
+	SyncAndroidImmersive();
 #else
 	Q_UNUSED(androidDisplayId);
 	setGeometry(QGuiApplication::screens()[monitor]->geometry());
@@ -307,6 +389,13 @@ void OBSProjector::OBSRender(void *data, uint32_t cx, uint32_t cy)
 
 	newCX = int(scale * float(targetCX));
 	newCY = int(scale * float(targetCY));
+
+#ifdef __ANDROID__
+	if (window->androidFullPhone.load(std::memory_order_relaxed)) {
+		androidProjectorRegion(g_androidScaleMode.load(std::memory_order_relaxed), int(cx), int(cy),
+				       int(targetCX), int(targetCY), x, y, newCX, newCY);
+	}
+#endif
 
 	startRegion(x, y, newCX, newCY, 0.0f, float(targetCX), 0.0f, float(targetCY));
 
@@ -402,6 +491,28 @@ void OBSProjector::ShowProjectorContextMenu(const QPoint &globalPos)
 		popup.addAction(QTStr("Projector.ResizeWindowToContent"), this, &OBSProjector::ResizeToContent);
 	}
 
+#ifdef __ANDROID__
+	if (androidFullPhone.load(std::memory_order_relaxed) && type != ProjectorType::Multiview) {
+		QMenu *scaleMenu = popup.addMenu(QTStr("Projector.Android.ScaleMode"));
+		QActionGroup *group = new QActionGroup(scaleMenu);
+		const int current = g_androidScaleMode.load(std::memory_order_relaxed);
+		struct {
+			const char *key;
+			int mode;
+		} entries[] = {{"Projector.Android.Scale.Fit", AndroidScaleFit},
+			       {"Projector.Android.Scale.Fill", AndroidScaleFill},
+			       {"Projector.Android.Scale.Stretch", AndroidScaleStretch}};
+		for (const auto &entry : entries) {
+			QAction *item = scaleMenu->addAction(QTStr(entry.key));
+			item->setCheckable(true);
+			item->setChecked(current == entry.mode);
+			group->addAction(item);
+			const int mode = entry.mode;
+			connect(item, &QAction::triggered, this, [mode]() { androidSetScaleMode(mode); });
+		}
+	}
+#endif
+
 	QAction *alwaysOnTopButton = new QAction(QTStr("Basic.MainMenu.View.AlwaysOnTop"), this);
 	alwaysOnTopButton->setCheckable(true);
 	alwaysOnTopButton->setChecked(isAlwaysOnTop);
@@ -482,6 +593,26 @@ void OBSProjector::SyncAndroidChromeState()
 {
 	androidChromeDpr.store(static_cast<float>(std::max(devicePixelRatioF(), 1.0)), std::memory_order_relaxed);
 	androidShowChrome.store(IsAndroidWindowedMovable(), std::memory_order_relaxed);
+}
+
+void OBSProjector::SyncAndroidImmersive(bool forceOff)
+{
+	/* "Full phone" = fullscreen on the phone's own screen (not windowed, not an external display). */
+	const bool want = !forceOff && savedMonitor >= 0 && savedAndroidDisplayId < 0 && !IsAndroidExternalDisplay();
+	androidFullPhone.store(want, std::memory_order_relaxed);
+
+	if (want == androidImmersive) {
+		if (want)
+			androidSetImmersive(true);
+		return;
+	}
+	androidImmersive = want;
+	if (want) {
+		if (g_androidImmersiveCount++ == 0)
+			androidSetImmersive(true);
+	} else if (g_androidImmersiveCount > 0 && --g_androidImmersiveCount == 0) {
+		androidSetImmersive(false);
+	}
 }
 
 int OBSProjector::HitTestAndroidDrag(const QPoint &pos) const
@@ -623,6 +754,9 @@ bool OBSProjector::event(QEvent *event)
 	    evType == QEvent::Hide) {
 		ClearAndroidTouchState();
 	}
+	/* Dialogs and the soft keyboard can bring the bars back; hide them again when we regain focus. */
+	if (evType == QEvent::WindowActivate && androidImmersive)
+		androidSetImmersive(true);
 	return OBSQTDisplay::event(event);
 }
 
@@ -876,6 +1010,7 @@ void OBSProjector::OpenWindowedProjector()
 #ifdef __ANDROID__
 	obsAndroidAttachRawTouchTracker(this);
 	SyncAndroidChromeState();
+	SyncAndroidImmersive();
 #endif
 
 	OBSSource source = GetSource();
